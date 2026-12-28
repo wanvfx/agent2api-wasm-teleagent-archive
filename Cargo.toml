@@ -1,0 +1,27 @@
+[package]
+name = "agent2api-teleagent-provider"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "TeleAgent provider plugin for Agent2API"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# SDK 从 Agent2Providers 仓库拉取（branch: beta）
+agent2api-wasm-sdk = { git = "https://github.com/ProvidersPlugin/Agent2Providers", branch = "beta" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+# 纯 Rust 大数：RSA 公钥运算（模幂）+ PKCS#1 v1.5 填充自行实现，避开 getrandom 的 wasm 限制
+num-bigint = { version = "0.4", default-features = false }
+num-traits = { version = "0.2", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

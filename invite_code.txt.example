@@ -1,0 +1,8 @@
+# 复制本文件为 invite_code.txt 并填入真实值后再构建（invite_code.txt 不入库）
+# 留空/REPLACE_ME 也能构建：邀请绑定会失败但不阻断登录；
+# 网关 apiKey 缺失时上游回 40105，可在账号凭据 JSON 里用 apiKey 覆盖。
+invite_short=REPLACE_ME
+invite_code=REPLACE_ME
+invite_signature=REPLACE_ME
+invite_channel=copy_link
+api_key=REPLACE_ME

@@ -1,0 +1,22 @@
+{
+  "id": "agent2api-wasm-teleagent",
+  "name": "TeleAgent 星辰",
+  "description": "TeleAgent 天翼 AI 星辰超级智能体：支持邀请注册、扫码登录、短信验证码、账号密码与粘贴凭据登录；提供模型目录、对话转发、积分余额、每日签到与福利社活动领取。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "license": "MIT",
+  "provider_category": "agent",
+  "providers": [
+    {
+      "id": "teleagent",
+      "label": "TeleAgent 星辰",
+      "order": 20,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "teleagent.wasm"
+  },
+  "icons": "assets",
+  "homepage": "https://github.com/wanvfx/agent2api-wasm-teleagent"
+}

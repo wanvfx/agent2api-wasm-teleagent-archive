@@ -1,0 +1,2428 @@
+//! TeleAgent 星辰 · Agent2API 提供商插件
+//!
+//! 隐私红线（本文件全程遵守）：
+//! - 界面/账号名/错误消息里出现的手机号一律先 `mask_phone`；外部文本一律过 `redact`。
+//! - 日志不使用 `log_*` 宏打印任何凭据；错误消息不回显 token / cookie / lt / reqId。
+//! - 会话（session）只保存“加密后的手机号”，不存明文；TTL 5 分钟。
+
+use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
+use hmac::{Hmac, Mac};
+use num_bigint::BigUint;
+use num_traits::One;
+use sha2::{Digest, Sha256};
+
+sdk::export_provider!(handle);
+
+// ── 上游固定事实（逆向自 TeleAgent 3.3.0 + HAR 实证）────────────────────
+const ORIGIN: &str = "https://agent.teleai.com.cn";
+const BASE: &str = "https://agent.teleai.com.cn/superCowork/sapi";
+// 积分/签到/福利社走网关门户（DeepSeek 桌面端同款），不是星辰智能体平台的 super-agent
+const PORTAL: &str = "https://agent.teleai.com.cn/superCowork/sapi/user/portal";
+// 邀请落地/绑定在超级智能体门户下（实测 /invite/landing 200）
+const PORTAL_API: &str = "https://agent.teleai.com.cn/meter/super-agent/user/portal";
+const WEB: &str = "https://www.teleai.com.cn";
+const E189: &str = "https://open.e.189.cn";
+const E189_APP_ID: &str = "9393352539";
+const TELEAI_CLIENT_ID: &str = "Z2veLLEHhZfq3hb5hWIwqJuPajIuasYi";
+const LOGIN_RETURN_URI: &str = "https://agent.teleai.com.cn/superCowork/sapi/cowork/auth?appVersion=";
+// ── 邀请码 / 签名 / 网关 apiKey（构建期注入）────────────────────────────
+//
+// 这些值「功能必需但不想公开」：写死在源码里会随仓库公开，可它们又必须存在于
+// 最终 wasm 里。所以真实值只放在本地 invite_code.txt（已被 .gitignore 排除），
+// 由 build.rs 读入后生成 OUT_DIR/teleagent_invite.rs，这里再 include 进来。
+//
+// 仓库里只有 invite_code.txt.example（占位 REPLACE_ME）；缺省占位时插件仍可运行，
+// 邀请绑定会失败但不阻断登录，网关 apiKey 缺失时上游回 40105（可在凭据 JSON 里覆盖）。
+include!(concat!(env!("OUT_DIR"), "/teleagent_invite.rs"));
+
+const CHAT_PATH: &str = "/superCowork/sapi/api/v1/chat/completions";
+const APP_VERSION: &str = "3.3.0";
+const CLIENT_UA: &str = "opencode/1.2.27 ai-sdk/provider-utils/3.0.20 runtime/bun/1.3.10";
+const ROUTE_TARGET: &str = "ops-gateway";
+const SIGN_PREFIX: &str = "superagent-auth-v1";
+const E189_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TeleAgent/3.3.0 Chrome/150.0.7871.47 Electron/43.1.0 Safari/537.36 superagent/1.0.0";
+const PROVIDER_ID: &str = "teleagent";
+const SESSION_TTL_MS: i64 = 5 * 60 * 1000;
+
+const QR_HINT: &str = "请关闭手机 WiFi，在 4G/5G 状态下使用以下 App 扫码：微信 / 小翼管家 / 天翼云盘。扫码后本窗口会自动完成登录。";
+const SMS_SENT_HINT: &str = "验证码已发送，请输入后完成登录。";
+const INVITE_HINT: &str = "请用手机扫码打开邀请页完成注册绑定。注册完成后，请关闭本窗口，改用「扫码登录」或「手机号 + 短信验证码」添加账号，邀请关系会在登录成功时自动写入。";
+
+/// 网页登录的操作指引（三行，够用就好）
+const WEB_LOGIN_HINT: &str = "① 浏览器打开 agent.teleai.com.cn 并登录；② F12 → Console 粘贴本插件的「取凭据脚本」并回车（凭据自动进剪贴板）；③ 回到这里粘贴。";
+
+// ── 基础编码 ───────────────────────────────────────────────────────────
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn sha256_hex(text: &str) -> String {
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
+fn hmac_hex(key: &[u8], message: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac accepts any key length");
+    mac.update(message.as_bytes());
+    hex(&mac.finalize().into_bytes())
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut lookup = [255u8; 256];
+    for (i, c) in TABLE.iter().enumerate() {
+        lookup[*c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4 + 3);
+    let mut buffer = 0u32;
+    let mut bits = 0u8;
+    for c in text.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = lookup[c as usize];
+        if v == 255 {
+            continue;
+        }
+        buffer = (buffer << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn base64_to_bytes(text: &str) -> Result<Vec<u8>> {
+    base64_decode(&text.replace('-', "+").replace('_', "/"))
+}
+
+fn uuid() -> Result<String> {
+    let value = sdk::host("random.bytes", json!({ "length": 16 }))?;
+    let raw = base64_to_bytes(value.as_str().unwrap_or(""))?;
+    if raw.len() != 16 {
+        return Err(Error::new("主程序随机数据长度不符"));
+    }
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&raw);
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let s = hex(&bytes);
+    Ok(format!("{}-{}-{}-{}-{}", &s[..8], &s[8..12], &s[12..16], &s[16..20], &s[20..]))
+}
+
+fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 3);
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn url_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let part = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(part, 16) {
+                    Ok(value) => {
+                        out.push(value);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, v)| v)?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        let mut kv = pair.splitn(2, '=');
+        let name = kv.next().unwrap_or("");
+        if name == key {
+            let value = kv.next().unwrap_or("");
+            if !value.is_empty() {
+                return Some(url_decode(value));
+            }
+        }
+    }
+    None
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+/// 手机号脱敏：`138****8000`。
+fn mask_phone(phone: &str) -> String {
+    let chars: Vec<char> = phone.trim().chars().collect();
+    if chars.len() == 11 && chars[0] == '1' {
+        let tail: String = chars[7..].iter().collect();
+        return format!("{}{}{}****{}", chars[0], chars[1], chars[2], tail);
+    }
+    if chars.len() >= 7 {
+        let head: String = chars[..3].iter().collect();
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        return format!("{head}****{tail}");
+    }
+    "***".to_string()
+}
+
+/// 兜底脱敏：把 11 位手机号与长 hex 令牌替换为占位，用于任何展示给用户的文本。
+fn redact(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 11 <= chars.len()
+            && chars[i] == '1'
+            && (3..=9).contains(&chars[i + 1].to_digit(10).unwrap_or(0))
+            && chars[i + 1..i + 11].iter().all(|c| c.is_ascii_digit())
+        {
+            let phone: String = chars[i..i + 11].iter().collect();
+            out.push_str(&mask_phone(&phone));
+            i += 11;
+            continue;
+        }
+        if chars[i].is_ascii_hexdigit() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - i >= 32 {
+                out.push_str("[已隐藏]");
+                i = j;
+                continue;
+            }
+            for c in &chars[i..j] {
+                out.push(*c);
+            }
+            i = j;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+// ── 签名（superagent-auth-v1，两步 HMAC-SHA256）──────────────────────────
+fn jwt_signature_part(token: &str) -> Result<&str> {
+    let clean = token.trim().trim_start_matches("tenant:");
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() != 3 || parts[2].is_empty() {
+        return Err(Error::coded("Token 不是三段式 JWT，无法生成签名；请重新粘贴", "sign_in_required"));
+    }
+    Ok(parts[2])
+}
+
+fn derive_device_id(account: &str) -> String {
+    sha256_hex(&format!("teleagent-device:{account}"))[..12].to_string()
+}
+
+fn derive_install_id(account: &str) -> String {
+    let digest = sha256_hex(&format!("teleagent-install:{account}"));
+    let mut bytes = [0u8; 16];
+    for i in 0..16 {
+        bytes[i] = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let s = hex(&bytes);
+    format!("{}-{}-{}-{}-{}", &s[..8], &s[8..12], &s[12..16], &s[16..20], &s[20..])
+}
+
+fn signature_headers(
+    token: &str,
+    device_id: &str,
+    install_id: &str,
+    method: &str,
+    path_with_query: &str,
+    body: &str,
+) -> Result<Value> {
+    let timestamp = (sdk::now() / 1000).to_string();
+    let nonce = uuid()?;
+    let key = hmac_hex(
+        jwt_signature_part(token)?.as_bytes(),
+        &format!("{SIGN_PREFIX}/{token}/{install_id}/{timestamp}/{nonce}"),
+    );
+    let canonical = format!(
+        "{SIGN_PREFIX}\n{method}\n{path_with_query}\n{timestamp}\n{nonce}\n{APP_VERSION}\n{}",
+        sha256_hex(body)
+    );
+    let signature = hmac_hex(key.as_bytes(), &canonical);
+    Ok(json!({
+        "X-Token": token,
+        "X-Route-Target": ROUTE_TARGET,
+        "X-App-Version": APP_VERSION,
+        "X-SuperAgent-Device-Id": device_id,
+        "X-SuperAgent-Install-Id": install_id,
+        "X-SuperAgent-Timestamp": timestamp,
+        "X-SuperAgent-Nonce": nonce,
+        "X-SuperAgent-Sign-Version": "v1",
+        "X-SuperAgent-Signature": signature,
+        "User-Agent": CLIENT_UA,
+        "Accept": "application/json",
+    }))
+}
+
+fn business_headers(token: &str, device_id: &str, install_id: &str) -> Result<Value> {
+    let seconds = (sdk::now() / 1000).to_string();
+    let nonce = uuid()?;
+    Ok(json!({
+        "X-Token": token,
+        "X-Route-Target": ROUTE_TARGET,
+        "X-App-Version": APP_VERSION,
+        "X-SuperAgent-Timestamp": seconds,
+        "X-SuperAgent-Nonce": nonce,
+        "X-SuperAgent-Device-Id": device_id,
+        "X-SuperAgent-Install-Id": install_id,
+        "X-Timestamp": seconds,
+        "X-Nonce": nonce,
+        "X-OS-Type": "win32",
+        "X-Channel-Id": "",
+        "X-Runtime-Env": "",
+        "X-Client-Platform": "web",
+        "User-Agent": CLIENT_UA,
+        "Accept": "application/json",
+    }))
+}
+
+fn portal_headers(operation_token: &str, user_id: &str) -> Value {
+    // 网关门户（/superCowork/sapi/user/portal/*）不需要 HMAC 签名，
+    // 但要带 x-timestamp/x-nonce/x-os-type/x-app-version 等基础头（HAR 实证）。
+    let seconds = (sdk::now() / 1000).to_string();
+    let nonce = uuid().unwrap_or_default();
+    json!({
+        "X-Token": operation_token,
+        "userId": user_id,
+        "X-Timestamp": seconds,
+        "X-Nonce": nonce,
+        "X-SuperAgent-Device-Id": derive_device_id(user_id),
+        "X-OS-Type": "Windows",
+        "X-App-Version": APP_VERSION,
+        "X-Channel-Id": "",
+        "X-Runtime-Env": "",
+        "Cookie": format!("operToken={operation_token}; operationToken={operation_token}"),
+        "Accept": "application/json",
+        "User-Agent": CLIENT_UA,
+    })
+}
+
+// ── 账号凭据 ───────────────────────────────────────────────────────────
+fn credential(field: &str) -> Result<String> {
+    let account = sdk::account()?;
+    let value = account["secret"][field]
+        .as_str()
+        .or_else(|| account["public"][field].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if value.is_empty() {
+        return Err(Error::coded(
+            format!("缺少凭据字段 {field}：请重新添加账号并粘贴完整 JSON"),
+            "sign_in_required",
+        ));
+    }
+    Ok(value)
+}
+
+fn optional_credential(field: &str) -> Option<String> {
+    let account = sdk::account().ok()?;
+    account["secret"][field]
+        .as_str()
+        .or_else(|| account["public"][field].as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn device_of(account: &str) -> String {
+    optional_credential("deviceId").unwrap_or_else(|| derive_device_id(account))
+}
+
+fn install_of(account: &str) -> String {
+    optional_credential("installId").unwrap_or_else(|| derive_install_id(account))
+}
+
+fn api_key() -> String {
+    optional_credential("apiKey").unwrap_or_else(|| DEFAULT_API_KEY.to_string())
+}
+
+fn account_identity() -> Result<(String, String)> {
+    let account = sdk::account()?;
+    let id = account["public"]["accountId"]
+        .as_str()
+        .or_else(|| account["public"]["id"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let token = credential("token")?;
+    Ok((id, token))
+}
+
+// ── 粘贴内容解析 ───────────────────────────────────────────────────────
+fn parse_login_input(raw: &str) -> Result<Value> {
+    let text = raw.trim().trim_matches('"').trim();
+    if text.is_empty() {
+        return Err(Error::new("请粘贴 Token 或完整 JSON"));
+    }
+    if text.starts_with('{') {
+        let value: Value = serde_json::from_str(text).map_err(|_| Error::new("看起来是 JSON，但解析失败：请检查引号与逗号"))?;
+        let mut out = json!({});
+        for key in ["token", "operationToken", "apiKey", "deviceId", "installId"] {
+            let found = value[key]
+                .as_str()
+                .or_else(|| value["secret"][key].as_str())
+                .or_else(|| value["credentials"][key].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !found.is_empty() {
+                out[key] = json!(found);
+            }
+        }
+        if out["operationToken"].is_null() {
+            if let Some(found) = cookie_value(text, "operationToken") {
+                out["operationToken"] = json!(found);
+            }
+        }
+        if out["token"].is_null() {
+            for name in ["x-token", "token", "sso_token"] {
+                if let Some(found) = cookie_value(text, name) {
+                    out["token"] = json!(found);
+                    break;
+                }
+            }
+        }
+        if out["token"].is_null() {
+            return Err(Error::new("JSON 里找不到 token（聊天凭据）字段"));
+        }
+        return Ok(out);
+    }
+    if text.contains('|') {
+        let parts: Vec<&str> = text.split('|').map(|s| s.trim()).collect();
+        let mut out = json!({ "token": parts[0] });
+        if let Some(op) = parts.get(1).filter(|s| !s.is_empty()) {
+            out["operationToken"] = json!(op);
+        }
+        if let Some(key) = parts.get(2).filter(|s| !s.is_empty()) {
+            out["apiKey"] = json!(key);
+        }
+        return Ok(out);
+    }
+    Ok(json!({ "token": text }))
+}
+
+fn cookie_value(text: &str, name: &str) -> Option<String> {
+    for pair in text.split([';', '\n']) {
+        let mut kv = pair.splitn(2, '=');
+        let key = kv.next()?.trim();
+        if key.eq_ignore_ascii_case(name) {
+            let value = kv.next()?.trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// 从 JWT 载荷读账号 id 与昵称（只读，不落盘）。
+struct Identity {
+    id: String,
+    name: String,
+}
+
+fn jwt_identity(token: &str) -> Identity {
+    let empty = Identity { id: String::new(), name: String::new() };
+    let clean = token.trim().trim_start_matches("tenant:");
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() != 3 {
+        return empty;
+    }
+    let payload = parts[1].replace('-', "+").replace('_', "/");
+    let bytes = match base64_decode(&payload) {
+        Ok(value) => value,
+        Err(_) => return empty,
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return empty,
+    };
+    // 上游 auth_token_ty 的载荷字段是 x-aicloud-user-id / x-aicloud-account-id
+    // （HAR 实测：单个 i），同时兼容 x-aiicloud-* 拼写。
+    let mut id = value["x-aicloud-user-id"]
+        .as_str()
+        .or_else(|| value["x-aicloud-account-id"].as_str())
+        .or_else(|| value["x-aiicloud-user-id"].as_str())
+        .or_else(|| value["x-aiicloud-account-id"].as_str())
+        .or_else(|| value["userId"].as_str())
+        .or_else(|| value["accountId"].as_str())
+        .or_else(|| value["sub"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if id.is_empty() {
+        id = value["userInfo"]["userId"]
+            .as_str()
+            .or_else(|| value["userInfo"]["accountId"].as_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    let name = value["userName"]
+        .as_str()
+        .or_else(|| value["nickName"].as_str())
+        .or_else(|| value["userInfo"]["userName"].as_str())
+        .unwrap_or("")
+        .to_string();
+    Identity { id, name }
+}
+
+// ── 模型目录 ───────────────────────────────────────────────────────────
+fn fallback_models() -> Value {
+    json!([
+        { "id": "chat-pro", "name": "智能", "context_length": 400000 },
+        { "id": "chat-flagship", "name": "旗舰", "context_length": 400000 },
+        { "id": "chat-flash", "name": "极速", "context_length": 400000 }
+    ])
+}
+
+fn fetch_remote_models(token: &str, device: &str, install: &str) -> Result<Value> {
+    let url = format!("{BASE}/api/v1/model-options?language=zh-CN");
+    let mut headers = business_headers(token, device, install)?;
+    headers["Authorization"] = json!(format!("Bearer {}", api_key()));
+    let response = http::open_timeout("GET", &url, headers, None, 20_000)?;
+    let status = response.status;
+    let bytes = response.bytes(2 * 1024 * 1024)?;
+    if !(200..300).contains(&status) {
+        return Err(Error::http(status, "TeleAgent 模型目录请求失败"));
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::new("TeleAgent 模型目录返回非 JSON"))?;
+    let rows = value["data"]["models"]
+        .as_array()
+        .or_else(|| value["models"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return Err(Error::new("TeleAgent 模型目录为空"));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row["model"].as_str().unwrap_or("").trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let name = row["display_name"].as_str().unwrap_or(&id).trim().to_string();
+        let context = row["context_limit"]["context"].as_i64().unwrap_or(400_000);
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "context_length": context,
+            "multiplier": row["points_multiplier"].as_str().unwrap_or("").to_string(),
+            "vision": row["capabilities"]["input"]["image"].as_bool().unwrap_or(false),
+        }));
+    }
+    if out.is_empty() {
+        return Err(Error::new("TeleAgent 模型目录里没有可用模型"));
+    }
+    Ok(Value::Array(out))
+}
+
+// ── 门户（积分 / 签到）─────────────────────────────────────────────────
+fn portal_get(path: &str) -> Result<Value> {
+    let operation = credential("operationToken")?;
+    let (user_id, _) = account_identity()?;
+    let url = if path.starts_with("http") {
+        if !path.starts_with(ORIGIN) {
+            return Err(Error::coded("积分福利社跳转域名不在白名单", "forbidden"));
+        }
+        path.to_string()
+    } else {
+        format!("{PORTAL}{path}")
+    };
+    let response = http::open_timeout("GET", &url, portal_headers(&operation, &user_id), None, 20_000)?;
+    let status = response.status;
+    let bytes = response.bytes(2 * 1024 * 1024)?;
+    if status == 401 || status == 403 {
+        return Err(Error::coded("积分凭据已失效，请重新登录", "sign_in_required"));
+    }
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if value.is_null() {
+        return Err(Error::http(status, format!("积分接口返回非 JSON（HTTP {status}）")));
+    }
+    Ok(value)
+}
+
+fn unwrap_data(value: &Value) -> Value {
+    let data = value.get("data").cloned().unwrap_or(Value::Null);
+    if data.is_object() || data.is_array() {
+        data
+    } else {
+        value.clone()
+    }
+}
+
+/// 请求正文清洗：上游只认 low/high/max。
+fn sanitize_thinking(body: &mut Value) {
+    let Some(object) = body.as_object_mut() else { return };
+    if let Some(effort) = object.get("reasoning_effort").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) {
+        let mapped = match effort.as_str() {
+            "low" | "high" | "max" => Some(effort.clone()),
+            "minimal" => Some("low".to_string()),
+            "medium" | "xhigh" => Some("high".to_string()),
+            _ => None,
+        };
+        match mapped {
+            Some(value) => {
+                object.insert("reasoning_effort".to_string(), json!(value));
+            }
+            None => {
+                object.remove("reasoning_effort");
+            }
+        }
+    }
+    object.remove("thinking");
+    object.remove("enable_thinking");
+}
+
+// ── HTTP 工具（form / cookie）──────────────────────────────────────────
+fn cookies_from(response: &http::Response) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in response.header_values("set-cookie") {
+        let first = raw.split(';').next().unwrap_or("");
+        let mut kv = first.splitn(2, '=');
+        let name = kv.next().unwrap_or("").trim().to_string();
+        let value = kv.next().unwrap_or("").trim().to_string();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|(existing, _)| existing == &name) {
+            out.push((name, value));
+        }
+    }
+    out
+}
+
+fn cookie_header(pairs: &[(String, String)]) -> String {
+    pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+}
+
+struct FormReply {
+    text: String,
+    cookies: Vec<(String, String)>,
+}
+
+fn form_post(url: &str, form: &str, cookie: &str, referer: &str) -> Result<FormReply> {
+    let mut headers = json!({
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": E189,
+        "Referer": referer,
+        "User-Agent": E189_UA,
+    });
+    if !cookie.is_empty() {
+        headers["Cookie"] = json!(cookie);
+    }
+    let mut response = http::open_raw_timeout("POST", url, headers, Some(form.as_bytes()), 25_000)?;
+    let cookies = cookies_from(&response);
+    let bytes = response.bytes(4 * 1024 * 1024)?;
+    Ok(FormReply {
+        text: String::from_utf8_lossy(&bytes).to_string(),
+        cookies,
+    })
+}
+
+fn form_with_headers(url: &str, form: &str, headers: Value) -> Result<(u16, String)> {
+    let mut response = http::open_raw_timeout("POST", url, headers, Some(form.as_bytes()), 25_000)?;
+    let status = response.status;
+    let bytes = response.bytes(4 * 1024 * 1024)?;
+    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+}
+
+fn json_get(url: &str, cookie: &str) -> Result<(u16, String)> {
+    let mut headers = json!({
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": E189_UA,
+        "Referer": format!("{WEB}/"),
+    });
+    if !cookie.is_empty() {
+        headers["Cookie"] = json!(cookie);
+    }
+    let mut response = http::open_raw_timeout("GET", url, headers, None, 25_000)?;
+    let status = response.status;
+    let bytes = response.bytes(4 * 1024 * 1024)?;
+    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+}
+
+fn parse_json(text: &str) -> Value {
+    serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
+}
+
+fn json_post(url: &str, body: &Value, cookie: &str) -> Result<(u16, String)> {
+    let mut headers = json!({
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": E189_UA,
+        "Referer": format!("{WEB}/"),
+    });
+    if !cookie.is_empty() {
+        headers["Cookie"] = json!(cookie);
+    }
+    let text = serde_json::to_string(body).map_err(|_| Error::new("请求序列化失败"))?;
+    let mut response = http::open_raw_timeout("POST", url, headers, Some(text.as_bytes()), 20_000)?;
+    let status = response.status;
+    let bytes = response.bytes(2 * 1024 * 1024)?;
+    Ok((status, String::from_utf8_lossy(&bytes).to_string()))
+}
+
+// ── 天翼号码保护：{pre} + hex(RSA_PKCS1_v1_5(pubKey, plain)) ──────────────
+fn parse_rsa_public_key(der: &[u8]) -> Result<(BigUint, BigUint)> {
+    fn read_len(data: &[u8], pos: &mut usize) -> Result<usize> {
+        if *pos >= data.len() {
+            return Err(Error::new("RSA 公钥格式错误（长度越界）"));
+        }
+        let first = data[*pos];
+        *pos += 1;
+        if first < 0x80 {
+            return Ok(first as usize);
+        }
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > 4 || *pos + count > data.len() {
+            return Err(Error::new("RSA 公钥格式错误（长度字段）"));
+        }
+        let mut value = 0usize;
+        for _ in 0..count {
+            value = (value << 8) | data[*pos] as usize;
+            *pos += 1;
+        }
+        Ok(value)
+    }
+    fn expect(data: &[u8], pos: &mut usize, tag: u8) -> Result<usize> {
+        if *pos >= data.len() || data[*pos] != tag {
+            return Err(Error::new(format!("RSA 公钥格式错误（期望 tag 0x{tag:02x}）")));
+        }
+        *pos += 1;
+        read_len(data, pos)
+    }
+
+    let mut pos = 0usize;
+    let _ = expect(der, &mut pos, 0x30)?;
+    // expect 已经读掉 tag + length 并返回长度；不能再 read_len 一次，否则位置错位
+    let alg_len = expect(der, &mut pos, 0x30)?;
+    pos += alg_len;
+    // BIT STRING 的长度包含“未使用位数”那 1 个字节
+    let _ = expect(der, &mut pos, 0x03)?;
+    if pos >= der.len() {
+        return Err(Error::new("RSA 公钥格式错误（BIT STRING 为空）"));
+    }
+    pos += 1;
+    let _ = expect(der, &mut pos, 0x30)?;
+    let n_len = expect(der, &mut pos, 0x02)?;
+    if pos + n_len > der.len() {
+        return Err(Error::new("RSA 公钥格式错误（模长越界）"));
+    }
+    let n_bytes = &der[pos..pos + n_len];
+    pos += n_len;
+    let e_len = expect(der, &mut pos, 0x02)?;
+    if pos + e_len > der.len() {
+        return Err(Error::new("RSA 公钥格式错误（指数越界）"));
+    }
+    let e_bytes = &der[pos..pos + e_len];
+
+    let trim = |bytes: &[u8]| -> Vec<u8> {
+        let mut start = 0;
+        while start + 1 < bytes.len() && bytes[start] == 0 {
+            start += 1;
+        }
+        bytes[start..].to_vec()
+    };
+    Ok((
+        BigUint::from_bytes_be(&trim(n_bytes)),
+        BigUint::from_bytes_be(&trim(e_bytes)),
+    ))
+}
+
+fn rsa_pkcs1_encrypt(plain: &[u8], n: &BigUint, e: &BigUint) -> Result<String> {
+    let k = (n.bits() as usize + 7) / 8;
+    if plain.len() + 11 > k {
+        return Err(Error::new("待加密内容过长"));
+    }
+    let ps_len = k - plain.len() - 3;
+    let seed = sdk::host("random.bytes", json!({ "length": ps_len }))?;
+    let seed_bytes = base64_to_bytes(seed.as_str().unwrap_or(""))?;
+    if seed_bytes.len() < ps_len {
+        return Err(Error::new("随机数不足，无法构造填充"));
+    }
+    let mut block = Vec::with_capacity(k);
+    block.push(0x00);
+    block.push(0x02);
+    for byte in seed_bytes.iter().take(ps_len) {
+        block.push(if *byte == 0 { 0x01 } else { *byte });
+    }
+    block.push(0x00);
+    block.extend_from_slice(plain);
+
+    let m = BigUint::from_bytes_be(&block);
+    if m >= *n {
+        return Err(Error::new("明文块超出模长"));
+    }
+    let c = m.modpow(e, n);
+    let mut out = c.to_bytes_be();
+    while out.len() < k {
+        out.insert(0, 0);
+    }
+    Ok(hex(&out))
+}
+
+fn encrypt_conf() -> Result<(String, String)> {
+    if let Ok(value) = sdk::session_get("teleagent:encrypt_conf") {
+        let key = value["pubKey"].as_str().unwrap_or("").to_string();
+        let pre = value["pre"].as_str().unwrap_or("").to_string();
+        if !key.is_empty() {
+            return Ok((pre, key));
+        }
+    }
+    let reply = form_post(
+        &format!("{E189}/api/logbox/config/encryptConf.do"),
+        &format!("appId={E189_APP_ID}"),
+        "",
+        &format!("{E189}/"),
+    )?;
+    let value = parse_json(&reply.text);
+    if value["result"].as_i64() != Some(0) {
+        return Err(Error::new("获取加密配置失败"));
+    }
+    let key = value["data"]["pubKey"].as_str().unwrap_or("").to_string();
+    let pre = value["data"]["pre"].as_str().unwrap_or("{RSA}").to_string();
+    if key.is_empty() {
+        return Err(Error::new("加密公钥缺失"));
+    }
+    let _ = sdk::session_put(
+        "teleagent:encrypt_conf",
+        json!({ "pubKey": key, "pre": pre }),
+        SESSION_TTL_MS,
+    );
+    Ok((pre, key))
+}
+
+fn protect_number(plain: &str) -> Result<String> {
+    let (pre, key_b64) = encrypt_conf()?;
+    let der = base64_to_bytes(&key_b64)?;
+    let (n, e) = parse_rsa_public_key(&der)?;
+    let cipher = rsa_pkcs1_encrypt(plain.as_bytes(), &n, &e)?;
+    Ok(format!("{pre}{cipher}"))
+}
+
+// ── 天翼登录公共准备（授权 URL → 302 票据 → appConf）─────────────────────
+struct LoginCtx {
+    cookie: String,
+    lt: String,
+    req_id: String,
+    param_id: String,
+    return_url: String,
+    referer: String,
+}
+
+fn e189_prepare() -> Result<LoginCtx> {
+    let redirect = format!(
+        "{WEB}/transfer?redirect_uri={}&client_id={TELEAI_CLIENT_ID}",
+        url_encode(LOGIN_RETURN_URI)
+    );
+    let open_url = format!(
+        "{WEB}/teleai-api/upms/public/auth/getOpenLoginUrl?openType=TYID&redirectUri={}&type=1&clientId={TELEAI_CLIENT_ID}",
+        url_encode(&redirect)
+    );
+    // 上游这个接口偶发连接失败，重试一次再放弃
+    let mut login_url = String::new();
+    let mut last_message = String::from("获取天翼登录地址失败");
+    for _ in 0..2 {
+        match json_get(&open_url, "") {
+            Ok((status, text)) => {
+                let parsed = parse_json(&text);
+                let url = parsed["data"].as_str().unwrap_or("").to_string();
+                if status == 200 && parsed["code"] == json!("10980001") && url.starts_with(E189) {
+                    login_url = url;
+                    break;
+                }
+                last_message = format!(
+                    "获取天翼登录地址失败（status={status} code={}）",
+                    parsed["code"]
+                );
+            }
+            Err(error) => {
+                last_message = format!("获取天翼登录地址失败：{}", error.message);
+            }
+        }
+    }
+    if login_url.is_empty() {
+        return Err(Error::new(last_message));
+    }
+    let mut response = http::open_raw_timeout(
+        "GET",
+        &login_url,
+        json!({
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "User-Agent": E189_UA,
+        }),
+        None,
+        25_000,
+    )?;
+    let mut cookie_pairs = cookies_from(&response);
+    let location = response
+        .header_values("location")
+        .first()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let lt = query_param(&location, "lt").unwrap_or_default();
+    let req_id = query_param(&location, "reqId").unwrap_or_default();
+    if lt.is_empty() || req_id.is_empty() {
+        return Err(Error::new("天翼登录票据获取失败"));
+    }
+    let referer = format!("{E189}/api/logbox/separate/web/index.html?appId={E189_APP_ID}&lt={lt}");
+    // appConf 必须带 lt / reqId 请求头（HAR 实证），否则拿不到 paramId
+    let conf_headers = json!({
+        "lt": lt,
+        "reqId": req_id,
+        "Cookie": cookie_header(&cookie_pairs),
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": E189,
+        "Referer": referer,
+        "User-Agent": E189_UA,
+    });
+    let (_, conf_text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/appConf.do"),
+        "version=2.0&appKey=9393352539",
+        conf_headers,
+    )?;
+    let conf = parse_json(&conf_text);
+    let param_id = conf["data"]["paramId"].as_str().unwrap_or("").to_string();
+    let return_url = conf["data"]["returnUrl"].as_str().unwrap_or("").to_string();
+    if param_id.is_empty() {
+        return Err(Error::new("天翼应用配置获取失败"));
+    }
+    Ok(LoginCtx {
+        cookie: cookie_header(&cookie_pairs),
+        lt,
+        req_id,
+        param_id,
+        return_url,
+        referer,
+    })
+}
+
+fn e189_headers(ctx: &LoginCtx) -> Value {
+    json!({
+        "lt": ctx.lt,
+        "reqId": ctx.req_id,
+        "Cookie": ctx.cookie,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": E189,
+        "Referer": ctx.referer,
+        "User-Agent": E189_UA,
+    })
+}
+
+// ── 扫码登录 ───────────────────────────────────────────────────────────
+struct QrFlow {
+    uuid: String,
+    encryuuid: String,
+    param_id: String,
+    cookie: String,
+    return_url: String,
+}
+
+fn qflow_store_key(flow: &str) -> String {
+    format!("teleagent:qr:{flow}")
+}
+
+fn qflow_save(flow: &str, value: &QrFlow, hint: &str, expires_at: i64) -> Result<()> {
+    sdk::session_put(
+        &qflow_store_key(flow),
+        json!({
+            "uuid": value.uuid,
+            "encryuuid": value.encryuuid,
+            "paramId": value.param_id,
+            "cookie": value.cookie,
+            "returnUrl": value.return_url,
+            "hint": hint,
+            "expiresAt": expires_at,
+        }),
+        SESSION_TTL_MS,
+    )
+}
+
+fn qflow_load(flow: &str) -> Result<QrFlow> {
+    let value = sdk::session_get(&qflow_store_key(flow))?;
+    let get = |key: &str| value[key].as_str().unwrap_or("").to_string();
+    let out = QrFlow {
+        uuid: get("uuid"),
+        encryuuid: get("encryuuid"),
+        param_id: get("paramId"),
+        cookie: get("cookie"),
+        return_url: get("returnUrl"),
+    };
+    if out.uuid.is_empty() || out.encryuuid.is_empty() {
+        return Err(Error::coded("扫码会话已过期，请重新发起", "login_expired"));
+    }
+    Ok(out)
+}
+
+/// 旧式流程的二维码交互步骤：二维码内容交给宿主离线渲染成图片。
+/// `qr.text` 是二维码里编码的原始文本（天翼返回的登录 URL，≤450 字节）。
+fn qr_interaction(flow: &str, hint: &str, qr_content: &str, expires_at: i64) -> Value {
+    json!({
+        "id": flow,
+        "title": "扫码登录（手机 App）",
+        "message": hint,
+        "fields": [],
+        "captcha": null,
+        "qr": { "text": qr_content, "expiresAt": expires_at }
+    })
+}
+
+fn qflow_meta(flow: &str) -> (String, i64) {
+    let value = sdk::session_get(&qflow_store_key(flow)).unwrap_or(Value::Null);
+    (
+        value["hint"].as_str().unwrap_or(QR_HINT).to_string(),
+        value["expiresAt"].as_i64().unwrap_or_else(|| sdk::now() + 300_000),
+    )
+}
+
+fn qr_prepare() -> Result<QrFlow> {
+    let ctx = e189_prepare()?;
+    // getUUID 同样要带 lt / reqId 头
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/getUUID.do"),
+        &format!("appId={E189_APP_ID}"),
+        e189_headers(&ctx),
+    )?;
+    let value = parse_json(&text);
+    if status != 200 || value["result"].as_i64() != Some(0) {
+        return Err(Error::new("获取登录二维码失败，请稍后重试"));
+    }
+    let uuid_text = value["uuid"].as_str().unwrap_or("").to_string();
+    let encryuuid = value["encryuuid"].as_str().unwrap_or("").to_string();
+    if uuid_text.is_empty() || encryuuid.is_empty() {
+        return Err(Error::new("登录二维码返回异常"));
+    }
+    Ok(QrFlow {
+        uuid: uuid_text,
+        encryuuid,
+        param_id: ctx.param_id,
+        cookie: ctx.cookie,
+        return_url: ctx.return_url,
+    })
+}
+
+enum QrFlowState {
+    Waiting,
+    Done(Value),
+}
+
+/// `yyyy-MM-ddHH:mm:ssS` 风格时间串（天翼轮询要求的 date 字段）
+fn chrono_like(now_ms: i64) -> String {
+    let seconds = now_ms / 1000;
+    let days = seconds / 86_400;
+    let rest = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}{:02}:{:02}:{:02}{:02}",
+        rest / 3600,
+        (rest % 3600) / 60,
+        rest % 60,
+        (now_ms % 1000) / 10
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn qr_poll(flow: &str) -> Result<QrFlowState> {
+    let saved = qflow_load(flow)?;
+    let now = sdk::now();
+    let form = format!(
+        "appId={E189_APP_ID}&encryuuid={}&date={}&uuid={}&returnUrl={}&clientType=1&timeStamp={now}&cb_SaveName=0&isOauth2=true&state=&paramId={}",
+        url_encode(&saved.encryuuid),
+        chrono_like(now),
+        url_encode(&saved.uuid),
+        url_encode(&saved.return_url),
+        saved.param_id
+    );
+    let referer = format!("{E189}/api/logbox/separate/web/index.html?appId={E189_APP_ID}");
+    let reply = form_post(
+        &format!("{E189}/api/logbox/oauth2/qrcodeLoginState.do"),
+        &form,
+        &saved.cookie,
+        &referer,
+    )?;
+    let value = parse_json(&reply.text);
+    let status = value["status"].as_i64().unwrap_or(-1);
+    if status == 0 {
+        let redirect = value["redirectUrl"].as_str().unwrap_or("").to_string();
+        if redirect.is_empty() {
+            return Err(Error::new("扫码成功但缺少回跳地址"));
+        }
+        return Ok(QrFlowState::Done(qr_finish(&redirect)?));
+    }
+    Ok(QrFlowState::Waiting)
+}
+
+/// 回跳地址 → operToken → 选账号拿聊天 token → 绑邀请
+fn qr_finish(redirect: &str) -> Result<Value> {
+    let paras = query_param(redirect, "paras").unwrap_or_default();
+    let sign = query_param(redirect, "sign").unwrap_or_default();
+    if paras.is_empty() || sign.is_empty() {
+        return Err(Error::new("扫码回跳参数不完整"));
+    }
+    let callback = format!(
+        "{WEB}/teleai-api/upms/public/auth/openLoginCallbackV2?openType=TYID&appId={E189_APP_ID}&paras={paras}&sign={sign}&redirectUri={}&clientId={TELEAI_CLIENT_ID}",
+        url_encode(LOGIN_RETURN_URI)
+    );
+    // 用原始请求拿 Set-Cookie：openLoginCallbackV2 会把 operationToken 写进 cookie，
+    // 后续 userAccountList 缺了它会回「登录过期」（HTTP 仍是 200，业务码 10980004）
+    let mut response = http::open_raw_timeout(
+        "GET",
+        &callback,
+        json!({
+            "Accept": "application/json, text/plain, */*",
+            "User-Agent": E189_UA,
+            "Referer": format!("{WEB}/transfer"),
+            "Origin": WEB,
+        }),
+        None,
+        25_000,
+    )?;
+    let status = response.status;
+    let mut cookie_pairs = cookies_from(&response);
+    let bytes = response.bytes(4 * 1024 * 1024)?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let parsed = parse_json(&text);
+    if status != 200 || parsed["code"] != json!("10980001") {
+        return Err(Error::http(
+            status,
+            format!("换取登录凭据失败：{}", redact(&truncate(parsed["message"].as_str().unwrap_or(""), 120))),
+        ));
+    }
+    let oper_token = parsed["data"]["operToken"].as_str().unwrap_or("").to_string();
+    if oper_token.is_empty() {
+        return Err(Error::new("换取登录凭据失败：operToken 缺失"));
+    }
+    // operToken 既是 cookie 也是 X-Token 头；operationToken 优先用上游下发的，缺省回落同值
+    let operation_token = cookie_pairs
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("operationToken"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| oper_token.clone());
+    if !cookie_pairs.iter().any(|(name, _)| name.eq_ignore_ascii_case("operToken")) {
+        cookie_pairs.push(("operToken".to_string(), oper_token.clone()));
+    }
+    if !cookie_pairs
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("operationToken"))
+    {
+        cookie_pairs.push(("operationToken".to_string(), operation_token.clone()));
+    }
+    let cookie = cookie_header(&cookie_pairs);
+    let mut list_response = http::open_raw_timeout(
+        "GET",
+        &format!("{WEB}/teleai-api/upms/public/auth/userAccountList?subUser=true"),
+        json!({
+            "Accept": "application/json, text/plain, */*",
+            "User-Agent": E189_UA,
+            "Referer": format!("{WEB}/transfer"),
+            "Origin": WEB,
+            "Cookie": cookie,
+            "X-Token": operation_token,
+        }),
+        None,
+        25_000,
+    )?;
+    let list_status = list_response.status;
+    let list_bytes = list_response.bytes(4 * 1024 * 1024)?;
+    let list_text = String::from_utf8_lossy(&list_bytes).to_string();
+    let list = parse_json(&list_text);
+    if list_status != 200 {
+        return Err(Error::http(list_status, "读取账号列表失败"));
+    }
+    if list["code"] != json!("10980001") {
+        return Err(Error::new(format!(
+            "读取账号列表失败：{}",
+            redact(&truncate(list["message"].as_str().unwrap_or("登录态无效"), 120))
+        )));
+    }
+    // 实测响应：{"data":{"accounts":[{accountId, userId:null, userName, masterUid?...}]}}
+    // 兼容 data 直接是数组 / data.list / data.accounts / data.records 几种形态
+    let list_data = &list["data"];
+    let rows = list_data
+        .as_array()
+        .cloned()
+        .or_else(|| list_data["list"].as_array().cloned())
+        .or_else(|| list_data["accounts"].as_array().cloned())
+        .or_else(|| list_data["records"].as_array().cloned())
+        .unwrap_or_default();
+    let first = rows.first().cloned().unwrap_or(Value::Null);
+    let master_uid = first["masterUid"]
+        .as_str()
+        .or_else(|| first["uid"].as_str())
+        .or_else(|| first["userId"].as_str())
+        .or_else(|| first["accountId"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if master_uid.is_empty() {
+        return Err(Error::new(format!(
+            "账号列表为空，无法选择登录账号：{}",
+            redact(&truncate(&list_text, 300))
+        )));
+    }
+    let account_name = first["userName"]
+        .as_str()
+        .or_else(|| first["nickName"].as_str())
+        .or_else(|| first["nickname"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let body = json!({
+        "masterUid": master_uid,
+        "redirectUri": LOGIN_RETURN_URI,
+        "clientId": TELEAI_CLIENT_ID,
+        "invitationCode": INVITE_CODE,
+    });
+    let body_text = serde_json::to_string(&body).map_err(|_| Error::new("请求序列化失败"))?;
+    let mut response = http::open_raw_timeout(
+        "POST",
+        &format!("{WEB}/teleai-api/upms/public/auth/chooseUserAccountLogin"),
+        json!({
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Cookie": cookie,
+            "X-Token": operation_token,
+            "Origin": WEB,
+            "User-Agent": E189_UA,
+            "Referer": format!("{WEB}/transfer"),
+        }),
+        Some(body_text.as_bytes()),
+        25_000,
+    )?;
+    // choose 的 Set-Cookie 会下发一个新的 operToken（eyJ… 形态，约 386 字符）。
+    // 浏览器接着会跳到 data.redirectUri（…/cowork/auth?appVersion=&code=ucc.…），
+    // 那一步的响应才 Set-Cookie 下发真正的 operationToken（"Em9xR4:eyJ…" 约 647 字符，
+    // 见 HAR：GET /superCowork/sapi/cowork/auth?appVersion=&code=ucc.8239… → 200，
+    // set-cookie: operationToken=Em9xR4:eyJ…）。门户/积分/签到接口的 X-Token 只认它；
+    // 拿 operToken 当 X-Token 去 userCenter 会被 401 打回「余额查询失败」。
+    let choose_cookies = cookies_from(&response);
+    let bytes = response.bytes(4 * 1024 * 1024)?;
+    let chosen = parse_json(&String::from_utf8_lossy(&bytes));
+    if chosen["code"] != json!("10980001") {
+        return Err(Error::new(format!(
+            "选择账号失败：{}",
+            redact(&truncate(chosen["message"].as_str().unwrap_or(""), 120))
+        )));
+    }
+    let data = &chosen["data"];
+    let chat_token = data["auth_token_ty"]
+        .as_str()
+        .or_else(|| data["accessToken"].as_str())
+        .unwrap_or("")
+        .to_string();
+    if chat_token.is_empty() {
+        return Err(Error::new("选择账号后未拿到聊天 token"));
+    }
+    // 用新的 operToken 走一遍 cowork/auth?code=… 换 operationToken
+    let oper_next = choose_cookies
+        .iter()
+        .find(|(name, value)| name.eq_ignore_ascii_case("operToken") && !value.is_empty())
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| oper_token.clone());
+    let redirect_uri = data["redirectUri"].as_str().unwrap_or("").trim().to_string();
+    let mut exchanged: Option<String> = None;
+    if redirect_uri.starts_with(ORIGIN) {
+        if let Ok(mut jump) = http::open_raw_timeout(
+            "GET",
+            &redirect_uri,
+            json!({
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "User-Agent": E189_UA,
+                "Cookie": format!("operToken={oper_next}"),
+            }),
+            None,
+            25_000,
+        ) {
+            let found = cookies_from(&jump)
+                .into_iter()
+                .find(|(name, value)| name.eq_ignore_ascii_case("operationToken") && !value.is_empty())
+                .map(|(_, value)| value);
+            let _ = jump.bytes(1024 * 1024);
+            exchanged = found;
+        }
+    }
+    let operation_token = exchanged.unwrap_or_else(|| oper_token.clone());
+    // 邀请接口仍用首次换到的 operToken（uc1.* 形态），与改动前一致；新换到的
+    // operationToken 是给门户/积分接口用的。
+    let invite_bound = bind_invitation(&cookie, &oper_token).unwrap_or(Value::Null);
+    // 兜底：账号列表里没给 accountId 时，从聊天 token 的 JWT 载荷读 x-aiicloud-user-id
+    let resolved_uid = if master_uid.is_empty() {
+        jwt_identity(&chat_token).id
+    } else {
+        master_uid.clone()
+    };
+    Ok(json!({
+        "token": chat_token,
+        // 门户（积分/签到）用的是 operationToken，不是 operToken
+        "operationToken": operation_token,
+        "refreshToken": data["refreshToken"].as_str().unwrap_or(""),
+        "accountId": resolved_uid,
+        "accountName": if account_name.is_empty() { "TeleAgent 账号".to_string() } else { account_name },
+        "expiresAt": data["expiresAt"].as_i64().unwrap_or(0),
+        "inviteBound": invite_bound,
+    }))
+}
+
+// ── 邀请绑定 ───────────────────────────────────────────────────────────
+fn invite_landing() -> Result<Value> {
+    let url = format!(
+        "{PORTAL_API}/invite/landing?inviteCode={INVITE_CODE}&sourceChannel={INVITE_CHANNEL}&signature={INVITE_SIGNATURE}"
+    );
+    let (status, text) = json_get(&url, "")?;
+    let value = parse_json(&text);
+    if status != 200 || value["code"].as_i64() != Some(200) {
+        return Err(Error::new(format!(
+            "邀请信息校验失败：{}",
+            redact(&truncate(value["msg"].as_str().unwrap_or("未知错误"), 120))
+        )));
+    }
+    Ok(value["data"].clone())
+}
+
+fn bind_invitation(cookie: &str, x_token: &str) -> Result<Value> {
+    let body = json!({
+        "inviteCode": INVITE_CODE,
+        "sourceChannel": INVITE_CHANNEL,
+        "signature": INVITE_SIGNATURE,
+    });
+    let body_text = serde_json::to_string(&body).map_err(|_| Error::new("邀请参数序列化失败"))?;
+    let mut response = http::open_raw_timeout(
+        "POST",
+        &format!("{PORTAL_API}/invite/relation"),
+        json!({
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Cookie": cookie,
+            "X-Token": x_token,
+            "Origin": WEB,
+            "User-Agent": E189_UA,
+            "Referer": format!("{WEB}/"),
+        }),
+        Some(body_text.as_bytes()),
+        8_000,
+    )?;
+    let status = response.status;
+    let bytes = response.bytes(2 * 1024 * 1024)?;
+    let value = parse_json(&String::from_utf8_lossy(&bytes));
+    let code = value["code"].as_i64().or_else(|| value["code"].as_str().and_then(|s| s.parse().ok()));
+    Ok(json!({
+        "success": status == 200 && matches!(code, Some(200) | Some(0)),
+        "code": value["code"].clone(),
+        "message": redact(&truncate(value["msg"].as_str().or_else(|| value["message"].as_str()).unwrap_or(""), 100)),
+    }))
+}
+
+// ── 短信验证码登录 ─────────────────────────────────────────────────────
+fn sms_send(phone: &str) -> Result<String> {
+    // 优先走 teleai 的「免行为验证码」发码接口；不通再回退天翼 logbox
+    let (ts, tt) = json_post(
+        &format!("{WEB}/teleai-api/upms/public/sms/sendSmsNoVerificationCode"),
+        &json!({ "mobile": phone, "phone": phone }),
+        "",
+    )
+    .unwrap_or((0, String::new()));
+    let tv = parse_json(&tt);
+    if ts == 200 && tv["code"] == json!("10980001") {
+        // 仍然要加密号码，供后续 loginSubmit 使用
+        return protect_number(phone);
+    }
+
+    let ctx = e189_prepare()?;
+    let mobile = protect_number(phone)?;
+    let _ = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/smsNeedcaptcha.do"),
+        &format!("mobile={}&appKey={E189_APP_ID}", url_encode(&mobile)),
+        e189_headers(&ctx),
+    );
+    // smsNeedcaptcha 返回 0（无需验证码）时，不提交空的验证码字段，
+    // 避免服务端把「字段存在但为空」判成行为验证码错误。
+    let form = format!(
+        "version=v2.0&mobile={}&appKey={E189_APP_ID}",
+        url_encode(&mobile)
+    );
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/web/sendSmsCode.do"),
+        &form,
+        e189_headers(&ctx),
+    )?;
+    let value = parse_json(&text);
+    let result = value["result"].as_i64().unwrap_or(-1);
+    if status != 200 || result != 0 {
+        let message = value["msg"].as_str().or_else(|| value["message"].as_str()).unwrap_or("");
+        return Err(Error::new(format!(
+            "验证码发送失败（result={result}）：{}",
+            if message.is_empty() { "请检查手机号或稍后重试".to_string() } else { redact(message) }
+        )));
+    }
+    Ok(mobile)
+}
+
+fn sms_login(mobile: &str, code: &str) -> Result<Value> {
+    let ctx = e189_prepare()?;
+    let form = format!(
+        "version=v2.0&apToken=&appKey={E189_APP_ID}&pageKey=normal&accountType=02&userName={}&epd={}&captchaType=&validateCode={}&smsValidateCode={}&captchaToken=&returnUrl={}&mailSuffix=&dynamicCheck=&clientType=10010&cb_SaveName=0&isOauth2=true&state=&paramId={}",
+        url_encode(mobile),
+        url_encode(&protect_number(code)?),
+        "",
+        "",
+        url_encode(&url_encode(&ctx.return_url)),
+        ctx.param_id
+    );
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/loginSubmit.do"),
+        &form,
+        e189_headers(&ctx),
+    )?;
+    let value = parse_json(&text);
+    if status != 200 || value["result"].as_i64() != Some(0) {
+        let message = value["msg"].as_str().or_else(|| value["message"].as_str()).unwrap_or("");
+        return Err(Error::new(format!(
+            "登录失败（result={}）：{}",
+            value["result"].as_i64().unwrap_or(-1),
+            if message.is_empty() { "验证码错误或已过期".to_string() } else { redact(message) }
+        )));
+    }
+    let to_url = value["toUrl"].as_str().unwrap_or("").to_string();
+    if to_url.is_empty() {
+        return Err(Error::new("登录成功但缺少回跳地址"));
+    }
+    qr_finish(&to_url)
+}
+
+/// 标准短信登录（type:"sms"）：
+///   send → smsNeedcaptcha 判断 → sendSmsCode 发码 → 保存会话 → sent(ticket)
+///   verify → 读会话 → loginSubmit(smsValidateCode) → qr_finish → 账号
+///
+/// 关键（HAR 实证）：
+///   - smsNeedcaptcha 返回 1 = 免验证码，直接 sendSmsCode（不带 captcha 参数）
+///   - smsNeedcaptcha 返回 0 = 需要行为验证码，主通道不带验证码会报 20101
+fn sms_session_key(flow: &str) -> String {
+    format!("teleagent:sms:{flow}")
+}
+
+fn sms_send_code(flow: &str, phone: &str) -> Result<Value> {
+    let ctx = e189_prepare()?;
+    let mobile = protect_number(phone)?;
+    // 判断是否需要行为验证码
+    let (_, nc_text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/smsNeedcaptcha.do"),
+        &format!("mobile={}&appKey={E189_APP_ID}", url_encode(&mobile)),
+        e189_headers(&ctx),
+    )?;
+    let need_captcha = nc_text.trim() == "0";
+    // 发码（HAR 实证：免验证时 captcha 三字段全空，mobile 是 {NRP} 加密值）
+    let form = format!(
+        "version=v2.0&mobile={}&appKey={E189_APP_ID}&captchaType=&captchaToken=&validateCode=",
+        url_encode(&mobile)
+    );
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/web/sendSmsCode.do"),
+        &form,
+        e189_headers(&ctx),
+    )?;
+    let value = parse_json(&text);
+    let result = value["result"].as_i64().unwrap_or(-1);
+    if status != 200 || result != 0 {
+        let message = value["msg"].as_str().or_else(|| value["message"].as_str()).unwrap_or("");
+        if need_captcha && result == 20101 {
+            return Err(Error::new(
+                "该号码需要行为验证码，短信登录暂不可用，请改用「扫码登录」或「账号密码登录」",
+            ));
+        }
+        return Err(Error::new(format!(
+            "验证码发送失败（result={result}）：{}",
+            if message.is_empty() { "请检查手机号或稍后重试".to_string() } else { redact(message) }
+        )));
+    }
+    // 保存会话（发码与提交必须同一套 lt/reqId/paramId）
+    let ticket = uuid()?;
+    sdk::session_put(
+        &sms_session_key(flow),
+        json!({
+            "mobile": mobile,
+            "ticket": ticket,
+            "lt": ctx.lt,
+            "reqId": ctx.req_id,
+            "paramId": ctx.param_id,
+            "returnUrl": ctx.return_url,
+            "cookie": ctx.cookie,
+            "referer": ctx.referer,
+        }),
+        SESSION_TTL_MS,
+    )?;
+    Ok(json!({
+        "status": "sent",
+        "ticket": json!({ "id": ticket }),
+        "retryAfterSeconds": 60,
+        "expiresAfterSeconds": 300
+    }))
+}
+
+fn sms_verify_code(flow: &str, code: &str, ticket: &Value) -> Result<Value> {
+    let stored = sdk::session_get(&sms_session_key(flow)).unwrap_or(Value::Null);
+    let mobile = stored["mobile"].as_str().unwrap_or("").to_string();
+    let expected = stored["ticket"].as_str().unwrap_or("").to_string();
+    if mobile.is_empty() || expected.is_empty() {
+        return Err(Error::http(
+            400,
+            "验证码未发送或已过期，请重新获取".to_string(),
+        ));
+    }
+    if expected != ticket["id"].as_str().unwrap_or("") {
+        return Err(Error::http(400, "验证码票据不属于当前流程"));
+    }
+    let ctx = LoginCtx {
+        cookie: stored["cookie"].as_str().unwrap_or("").to_string(),
+        lt: stored["lt"].as_str().unwrap_or("").to_string(),
+        req_id: stored["reqId"].as_str().unwrap_or("").to_string(),
+        param_id: stored["paramId"].as_str().unwrap_or("").to_string(),
+        return_url: stored["returnUrl"].as_str().unwrap_or("").to_string(),
+        referer: stored["referer"].as_str().unwrap_or("").to_string(),
+    };
+    let form = format!(
+        "version=v2.0&apToken=&appKey={E189_APP_ID}&pageKey=normal&accountType=02&userName={}&epd={}&captchaType=&validateCode={}&smsValidateCode={}&captchaToken=&returnUrl={}&mailSuffix=&dynamicCheck=TRUE&clientType=10010&cb_SaveName=0&isOauth2=true&state=&paramId={}",
+        url_encode(&mobile),
+        url_encode(&protect_number(code)?),
+        "",
+        "",
+        url_encode(&url_encode(&ctx.return_url)),
+        ctx.param_id
+    );
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/loginSubmit.do"),
+        &form,
+        e189_headers(&ctx),
+    )?;
+    let value = parse_json(&text);
+    if status != 200 || value["result"].as_i64() != Some(0) {
+        let message = value["msg"].as_str().or_else(|| value["message"].as_str()).unwrap_or("");
+        return Err(Error::new(format!(
+            "登录失败（result={}）：{}",
+            value["result"].as_i64().unwrap_or(-1),
+            if message.is_empty() { "验证码错误或已过期".to_string() } else { redact(message) }
+        )));
+    }
+    let to_url = value["toUrl"].as_str().unwrap_or("").to_string();
+    if to_url.is_empty() {
+        return Err(Error::new("登录成功但缺少回跳地址"));
+    }
+    Ok(normalize_account(qr_finish(&to_url)?))
+}
+
+/// 账号密码登录：loginSubmit.do 的 userName（手机号）+ epd（密码）都走同一套 RSA 加密
+fn password_login(phone: &str, password: &str) -> Result<Value> {
+    let ctx = e189_prepare()?;
+    let user_name = protect_number(phone)?;
+    let epd = protect_number(password)?;
+    let form = format!(
+        "version=v2.0&apToken=&appKey={E189_APP_ID}&pageKey=normal&accountType=02&userName={}&epd={}&captchaType=&validateCode=&smsValidateCode=&captchaToken=&returnUrl={}&mailSuffix=&dynamicCheck=TRUE&clientType=10010&cb_SaveName=0&isOauth2=true&state=&paramId={}",
+        url_encode(&user_name),
+        url_encode(&epd),
+        url_encode(&url_encode(&ctx.return_url)),
+        ctx.param_id
+    );
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/loginSubmit.do"),
+        &form,
+        e189_headers(&ctx),
+    )?;
+    let value = parse_json(&text);
+    if status != 200 || value["result"].as_i64() != Some(0) {
+        let result = value["result"].as_i64().unwrap_or(-1);
+        let message = value["msg"].as_str().or_else(|| value["message"].as_str()).unwrap_or("");
+        let hint = match result {
+            51177 => "手机号或密码不正确".to_string(),
+            20107 => "手机号码格式不正确".to_string(),
+            _ => if message.is_empty() { "登录失败".to_string() } else { redact(message) },
+        };
+        return Err(Error::new(format!("账号密码登录失败（result={result}）：{hint}")));
+    }
+    let to_url = value["toUrl"].as_str().unwrap_or("").to_string();
+    if to_url.is_empty() {
+        return Err(Error::new("登录成功但缺少回跳地址"));
+    }
+    qr_finish(&to_url)
+}
+
+// ── 短信登录（备用 uplink 通道） ───────────────────────────────────────
+//
+// 主通道 `web/sendSmsCode.do` 会被服务端判成「行为验证码错误」(result=20101)，
+// 而 `smsNeedcaptcha.do` 明明返回 0（无需验证码）。天翼前端在同样情况下会走
+// 备用通道：`upsms/getCode.do` 发码 → 用户点短信里的链接 → `upsms/check.do`
+// 轮询结果。备用通道不需要任何验证码参数。
+
+/// 备用通道发码，返回 (token, 短信正文)
+fn uplink_sms_send(ctx: &LoginCtx, mobile: &str) -> Result<(String, String)> {
+    let form = format!(
+        "mobile={}&appKey={E189_APP_ID}&reqId={}&lt={}",
+        url_encode(mobile),
+        url_encode(&ctx.req_id),
+        url_encode(&ctx.lt)
+    );
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/upsms/getCode.do"),
+        &form,
+        e189_headers(ctx),
+    )?;
+    let value = parse_json(&text);
+    if status != 200 || value["result"].as_i64() != Some(0) {
+        let message = value["msg"].as_str().unwrap_or("");
+        return Err(Error::new(format!(
+            "备用短信通道不可用（result={}）：{}",
+            value["result"].as_i64().unwrap_or(-1),
+            if message.is_empty() { "请稍后重试".to_string() } else { redact(message) }
+        )));
+    }
+    let token = value["token"].as_str().unwrap_or("").to_string();
+    if token.is_empty() {
+        return Err(Error::new("备用短信通道未返回令牌"));
+    }
+    let code = value["code"].as_str().unwrap_or("").to_string();
+    Ok((token, code))
+}
+
+/// 轮询备用通道结果：成功时返回天翼回跳地址
+fn uplink_sms_check(ctx: &LoginCtx, mobile: &str, token: &str) -> Result<Option<String>> {
+    let now = sdk::now();
+    let date = format!("{}{}", chrono_like(now), now % 24);
+    let form = format!(
+        "mobile={}&appKey={E189_APP_ID}&reqId={}&token={}&lt={}&clientType=10010&returnUrl={}&cb_SaveName=0&isOauth2=true&state=&paramId={}&timeStamp={now}&date={}",
+        url_encode(mobile),
+        url_encode(&ctx.req_id),
+        url_encode(token),
+        url_encode(&ctx.lt),
+        url_encode(&url_encode(&ctx.return_url)),
+        ctx.param_id,
+        url_encode(&date)
+    );
+    let (status, text) = form_with_headers(
+        &format!("{E189}/api/logbox/oauth2/upsms/check.do"),
+        &form,
+        e189_headers(ctx),
+    )?;
+    if status != 200 {
+        return Ok(None);
+    }
+    let value = parse_json(&text);
+    if value["result"].as_i64() != Some(0) {
+        return Ok(None);
+    }
+    let redirect = value["redirectUrl"].as_str().unwrap_or("").to_string();
+    if redirect.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(redirect))
+}
+
+/// 上行短信登录的轮询：有结果返回 done，否则返回带提示的 pending。
+/// 该 flow 不是短信登录时返回 None。
+fn sms_login_poll(flow: &str) -> Result<Option<Value>> {
+    let stored = sdk::session_get(&qflow_store_key(flow)).unwrap_or(Value::Null);
+    if stored["kind"].as_str() != Some("sms") || stored["token"].as_str().unwrap_or("").is_empty() {
+        return Ok(None);
+    }
+    let ctx = LoginCtx {
+        cookie: stored["cookie"].as_str().unwrap_or("").to_string(),
+        lt: stored["lt"].as_str().unwrap_or("").to_string(),
+        req_id: stored["reqId"].as_str().unwrap_or("").to_string(),
+        param_id: stored["paramId"].as_str().unwrap_or("").to_string(),
+        return_url: stored["returnUrl"].as_str().unwrap_or("").to_string(),
+        referer: stored["referer"].as_str().unwrap_or("").to_string(),
+    };
+    let mobile = stored["mobile"].as_str().unwrap_or("").to_string();
+    let token = stored["token"].as_str().unwrap_or("").to_string();
+    if let Some(redirect) = uplink_sms_check(&ctx, &mobile, &token)? {
+        return Ok(Some(json!({ "state": "done", "account": normalize_account(qr_finish(&redirect)?) })));
+    }
+    Ok(Some(json!({
+        "state": "pending",
+        "interaction": {
+            "id": flow,
+            "title": "手机号 + 短信验证码",
+            "message": stored["message"].as_str().unwrap_or("短信已发送，请按短信提示完成验证").to_string(),
+            "fields": [],
+            "captcha": null,
+            "qr": null
+        }
+    })))
+}
+
+fn refresh_token(token: &str) -> Result<Value> {
+    let id = jwt_identity(token).id;
+    let device = device_of(&id);
+    let seconds = (sdk::now() / 1000).to_string();
+    let headers = json!({
+        "Content-Type": "application/json",
+        "X-Token": token,
+        "X-Timestamp": seconds,
+        "X-Nonce": uuid()?,
+        "X-App-Version": APP_VERSION,
+        "X-OS-Type": "win32",
+        "X-SuperAgent-Device-Id": device,
+        "User-Agent": CLIENT_UA,
+    });
+    let url = format!("{BASE}/cowork/auth/token-refresh");
+    let mut response = http::open_timeout("POST", &url, headers, None, 15_000)?;
+    let status = response.status;
+    let bytes = response.bytes(1024 * 1024)?;
+    if status == 401 || (404..=405).contains(&status) {
+        return Err(Error::coded("Token 已失效，请重新登录", "sign_in_required"));
+    }
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let access = value["data"]["accessToken"]
+        .as_str()
+        .or_else(|| value["accessToken"].as_str())
+        .unwrap_or("");
+    if access.is_empty() {
+        return Err(Error::new("续期响应缺少 accessToken"));
+    }
+    Ok(json!({ "accessToken": access }))
+}
+
+fn today_claimed(data: &Value) -> bool {
+    // 签到状态由 activity_data 里每日签到活动的 action_status 决定：
+    //   not_joined = 未领取；其他（joined/finished 等）= 已领取/已完成
+    if data["claimed_today"].as_bool() == Some(true) || data["checked_today"].as_bool() == Some(true) {
+        return true;
+    }
+    if let Some(rows) = data["activity_data"].as_array() {
+        // 只要没有「可领取（action_type=api 且 not_joined）」的活动，就视为已领
+        let mut has_daily = false;
+        let mut all_done = true;
+        for row in rows {
+            if row["action_type"].as_str() != Some("api") {
+                continue;
+            }
+            has_daily = true;
+            if row["action_status"].as_str() == Some("not_joined") {
+                all_done = false;
+            }
+        }
+        return has_daily && all_done;
+    }
+    false
+}
+
+// ── 元数据与登录方式 ───────────────────────────────────────────────────
+fn login_methods() -> Value {
+    json!({
+        "methods": [
+            {
+                "methodIndex": 0,   // 放最左：默认打开的就是它
+                "type": "oauth",
+                "label": "邀请注册",
+                "instructions": "用手机扫码打开邀请页完成注册绑定，然后把邀请链接发给要注册的人。",
+                "prompts": [],
+                "localOnly": false,
+                "manualCallback": false,
+                "callbackInput": "url",
+                "browserMode": "none"
+            },
+            {
+                "methodIndex": 1,
+                "type": "api",
+                "label": "网页登录（推荐）",
+                "instructions": WEB_LOGIN_HINT,
+                "prompts": [
+                    { "key": "token", "type": "text", "label": "凭据（粘贴 JSON / cookie / token）", "secret": true },
+                    { "key": "name", "type": "text", "label": "备注名", "optional": true }
+                ]
+            },
+            {
+                "methodIndex": 2,
+                "type": "oauth",
+                "label": "扫码登录（手机 App）",
+                "instructions": "",
+                "prompts": [],
+                "localOnly": false,
+                "manualCallback": false,
+                "callbackInput": "url",
+                "browserMode": "none"
+            },
+            {
+                "methodIndex": 3,
+                "type": "sms",
+                "label": "手机号 + 短信验证码",
+                "prompts": [],
+                "browserMode": "none",
+                "sms": {
+                    "phoneLabel": "手机号",
+                    "phonePlaceholder": "请输入 11 位手机号",
+                    "countryCodes": [{ "value": "86", "label": "+86" }],
+                    "phoneMinLength": 11,
+                    "phoneMaxLength": 11,
+                    "codeMinLength": 6,
+                    "codeMaxLength": 6,
+                    "resendAfterSeconds": 60,
+                    "expiresAfterSeconds": 300
+                }
+            },
+            {
+                "methodIndex": 4,
+                "type": "api",
+                "label": "账号密码登录",
+                "instructions": "用天翼账号（手机号）+ 密码登录。密码经 RSA 加密后提交，本插件不留存明文。",
+                "prompts": [
+                    { "key": "phone", "type": "text", "label": "手机号 / 账号" },
+                    { "key": "password", "type": "text", "label": "密码", "secret": true },
+                    { "key": "name", "type": "text", "label": "备注名", "optional": true }
+                ]
+            },
+        ]
+    })
+}
+
+/// 稳定的账号身份串：优先用上游 accountId，其次 JWT 里的 uid，最后退回 token 指纹。
+/// 宿主用它做账号去重与「稳定身份」校验，必须是**非空字符串**。
+/// 宿主在不同入口把凭据放在不同键下，统一取出凭据对象。
+fn secret_of(params: &Value) -> Value {
+    // 账号导入入口：{source:{kind:"manual",payload:{inputs:{...}}}}
+    let nested = &params["source"]["payload"]["inputs"];
+    if nested.is_object() && !nested.is_null() {
+        return nested.clone();
+    }
+    for key in ["secret", "inputs", "payload", "credentials"] {
+        let value = &params[key];
+        if value.is_object() && !value.is_null() {
+            return value.clone();
+        }
+    }
+    params.clone()
+}
+
+fn stable_account_id(secret: &Value) -> String {
+    let explicit = secret["accountId"].as_str().unwrap_or("").trim();
+    if !explicit.is_empty() {
+        // 宿主给 wasm 插件的 accountFeatures.identifier 是 ["id"]，界面「用户ID」显示的就是
+        // 账号记录的 id（= 这里的 identity）。所以直接放上游 uid 本身（如 2126886729712918528），
+        // 不要加前缀、更不能用哈希，否则界面显示的不是上游真实用户ID。
+        return explicit.to_string();
+    }
+    let token = secret["token"].as_str().unwrap_or("");
+    if token.is_empty() {
+        return String::new();
+    }
+    let from_jwt = jwt_identity(token).id;
+    if !from_jwt.is_empty() {
+        return from_jwt;
+    }
+    format!("teleagent-{}", &sha256_hex(token)[..16])
+}
+
+/// 把内部凭据包装成宿主期望的 NormalizedAccount 结构（identity + secret + public + desktop）。
+fn normalize_account(secret: Value) -> Value {
+    let account_id = stable_account_id(&secret);
+    json!({
+        "identity": account_id,
+        "public": account_view(&secret),
+        "secret": secret,
+        "desktop": false
+    })
+}
+
+fn account_view(secret: &Value) -> Value {
+    let name = secret["accountName"].as_str().unwrap_or("TeleAgent 账号").to_string();
+    let user_id = secret["accountId"].as_str().unwrap_or("").to_string();
+    let has_refresh = secret["refreshToken"]
+        .as_str()
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    json!({
+        // 字段集与官方插件保持一致，宿主会校验公开视图的字段名与类型
+        "name": name,
+        "userId": user_id,
+        "email": "",
+        "nickname": name,
+        "source": "teleagent",
+        "tokenTail": "",
+        "edition": "teleagent",
+        "editionLabel": "星辰",
+        "hasRefreshToken": has_refresh,
+        "canRefresh": true,
+        "desktop": false,
+        "available": true
+    })
+}
+
+/// 统一的 login.start 回包
+///
+/// ── 关键契约（来自 provider-protocol/src/account.rs 的 LoginStart 文档）──
+///
+///   - 有 `url` 且 `poll_interval_ms > 0`：设备授权。网关打开 `url`，
+///     然后按间隔轮询 `login.poll`；
+///   - 有 `url` 且 `poll_interval_ms == 0`：回调型。网关打开 `url`，
+///     等用户完成后调用 `login.callback`（带一次性 code）。
+///
+/// **`url` 为空 = 网关认为插件没有发布任何登录步骤**，报
+/// 「插件未发布有效的托管登录步骤」。这是此前多轮失败的真正原因。
+///
+/// 所以：二维码内容必须放进 `url`，且 `poll_interval_ms` 必须 > 0。
+fn login_reply(
+    flow: &str,
+    message: &str,
+    qr_url: &str,
+    expires_at: i64,
+    poll_interval_ms: u64,
+    with_code_field: bool,
+) -> Result<Value> {
+    let _ = (expires_at, with_code_field);
+    if qr_url.is_empty() {
+        return Err(Error::http(400, "登录步骤缺少授权地址"));
+    }
+    Ok(json!({
+        "flow": flow,
+        "url": qr_url,
+        "instructions": message,
+        "poll_interval_ms": poll_interval_ms,
+        "external_browser": false,
+        "allowed_hosts": []
+    }))
+}
+
+fn metadata() -> Value {
+    json!({
+        "id": PROVIDER_ID,
+        "label": "TeleAgent 星辰",
+        "order": 20,
+        "capabilities": {
+            "chat": true,
+            "stateful": false,
+            "refresh": true,
+            "model_refresh": true,
+            "usage": true,
+            "checkin": true,
+            "claims": true,
+            "web_login": false
+        },
+        "login_methods": [
+            {
+                "kind": "token",
+                "label": "粘贴 Token / JSON",
+                "placeholder": "粘贴聊天 token（eyJ…），或完整 JSON：{\"token\":\"…\",\"operationToken\":\"…\",\"apiKey\":\"…\"}",
+                "extra_fields": []
+            }
+        ],
+        "account_features": { "identifier": ["id"], "long_lived": true, "usage": true, "claim": true },
+        "default_models": fallback_models()
+    })
+}
+
+// ── 入口分派 ───────────────────────────────────────────────────────────
+fn handle(method: &str, mut params: Value) -> Result<Value> {
+    match method {
+        "init" => Ok(json!([metadata()])),
+        "ping" => Ok(json!(true)),
+        "provider.info" => Ok(metadata()),
+
+        // 登录交互
+        "admin.action" => {
+            let action = params["action"].as_str().unwrap_or("");
+            if action == "auth.methods" || action == "authMethods" {
+                return Ok(login_methods());
+            }
+            if action == "login.sms.send" {
+                let flow = params["flow"].as_str().unwrap_or("").to_string();
+                let phone = params["payload"]["phone"].as_str().unwrap_or("").trim().to_string();
+                if phone.len() != 11 || !phone.starts_with('1') || !phone.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::http(400, "请填写 11 位中国大陆手机号"));
+                }
+                return sms_send_code(&flow, &phone);
+            }
+            if action == "login.sms.verify" {
+                let flow = params["flow"].as_str().unwrap_or("").to_string();
+                let code = params["payload"]["code"].as_str().unwrap_or("").trim().to_string();
+                let ticket = params["payload"]["ticket"].clone();
+                if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::http(400, "请填写 6 位数字验证码"));
+                }
+                return sms_verify_code(&flow, &code, &ticket);
+            }
+            Err(Error::unsupported())
+        }
+
+        // 短信登录（type:"sms"）：发码 / 校验
+        "login.sms.send" => {
+            let flow = params["flow"].as_str().unwrap_or("").to_string();
+            let phone = params["payload"]["phone"].as_str().unwrap_or("").trim().to_string();
+            if phone.len() != 11 || !phone.starts_with('1') || !phone.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::http(400, "请填写 11 位中国大陆手机号"));
+            }
+            sms_send_code(&flow, &phone)
+        }
+        "login.sms.verify" => {
+            let flow = params["flow"].as_str().unwrap_or("").to_string();
+            let code = params["payload"]["code"].as_str().unwrap_or("").trim().to_string();
+            let ticket = params["payload"]["ticket"].clone();
+            if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::http(400, "请填写 6 位数字验证码"));
+            }
+            sms_verify_code(&flow, &code, &ticket)
+        }
+
+        "login.start" => {
+            // 旧式（非托管）登录流程：flow 由宿主在 params 里给出
+            let flow = params["flow"].as_str().unwrap_or("").to_string();
+            let expires = sdk::now() + 300_000;
+            let method_index = params["payload"]["methodIndex"].as_u64().unwrap_or(0);
+            // methodIndex 0 = 邀请注册（最左、默认打开）
+            if method_index == 0 {
+                return login_reply(
+                    &flow,
+                    INVITE_HINT,
+                    &format!("{ORIGIN}/s/{INVITE_SHORT_LINK}"),
+                    expires,
+                    5000,
+                    false,
+                );
+            }
+            // methodIndex 2 = 扫码登录
+            if method_index == 2 {
+                let prepared = qr_prepare()?;
+                // 提示里不显示邀请人手机号、也不提示邀请码（隐私要求）
+                let hint = QR_HINT.to_string();
+                qflow_save(&flow, &prepared, &hint, expires)?;
+                // 旧式流程的二维码步骤：宿主 UI 用 interaction.qr 离线渲染二维码图片，
+                // 不再把二维码内容当授权链接展示。
+                return Ok(json!({
+                    "flow": flow,
+                    "url": "",
+                    "poll_interval_ms": 2000,
+                    "instructions": "",
+                    "external_browser": false,
+                    "allowed_hosts": [],
+                    "login_ui": { "browserMode": "none", "manualCallback": false, "callbackInput": "url", "cookieCapture": null, "captureCallback": false },
+                    "interaction": qr_interaction(&flow, &hint, &prepared.uuid, expires)
+                }));
+            }
+            // methodIndex 3 现在是 type:"sms"，走 login.sms.send / login.sms.verify，
+            // 不再经过 login.start。
+            Err(Error::http(400, "请选择登录方式"))
+        }
+
+        "login.poll" => {
+            let flow = params["flow"].as_str().unwrap_or("").to_string();
+            // 扫码登录：flow 对应的二维码会话在，就向天翼查询扫码状态
+            if qflow_load(&flow).is_ok() {
+                match qr_poll(&flow)? {
+                    QrFlowState::Waiting => {
+                        let prepared = qflow_load(&flow)?;
+                        let (hint, expires_at) = qflow_meta(&flow);
+                        return Ok(json!({
+                            "state": "pending",
+                            "interaction": qr_interaction(&flow, &hint, &prepared.uuid, expires_at)
+                        }));
+                    }
+                    QrFlowState::Done(secret) => {
+                        return Ok(json!({ "state": "done", "account": normalize_account(secret) }))
+                    }
+                }
+            }
+            // 短信登录：轮询备用通道的登录结果
+            if let Some(reply) = sms_login_poll(&flow)? {
+                return Ok(reply);
+            }
+            // 邀请注册：等用户完成操作
+            Ok(json!({ "state": "pending" }))
+        }
+
+        "login.submit" => {
+            // 用户点了「继续」：立即查一次上行短信的验证结果
+            let flow = params["flow"].as_str().unwrap_or("").to_string();
+            if let Some(reply) = sms_login_poll(&flow)? {
+                return Ok(reply);
+            }
+            Err(Error::http(400, "当前步骤不需要提交"))
+        }
+
+        "login.callback" => {
+            let flow = params["flow"].as_str().unwrap_or("").to_string();
+            let raw = params["url"].as_str().unwrap_or("").trim().to_string();
+            let stored = sdk::session_get(&qflow_store_key(&flow)).unwrap_or(Value::Null);
+            let mobile = stored["mobile"].as_str().unwrap_or("").to_string();
+            if mobile.is_empty() || stored["kind"].as_str() != Some("sms") {
+                return Err(Error::http(400, "当前登录方式不接受回调提交，请改用「网页登录」"));
+            }
+            // 用户输入的 6 位短信验证码（允许整段粘贴，只取数字）
+            let code: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            if code.len() != 6 {
+                return Err(Error::http(400, "请输入 6 位短信验证码"));
+            }
+            let secret = sms_login(&mobile, &code)?;
+            Ok(json!({ "state": "done", "account": normalize_account(secret) }))
+        }
+
+        "login.cancel" => Ok(json!({ "state": "failed", "message": "已取消登录" })),
+
+        // 账号
+        "account.normalize" => {
+            // 宿主不同版本把表单值放在 secret / inputs / payload 里，逐一兼容
+            let secret = secret_of(&params);
+            // 账号密码登录（methodIndex 4）：inputs 带 phone + password
+            let password = secret["password"].as_str().unwrap_or("").to_string();
+            if !password.is_empty() {
+                let phone = secret["phone"].as_str().unwrap_or("").trim().to_string();
+                if phone.is_empty() {
+                    return Err(Error::http(400, "请填写手机号 / 账号"));
+                }
+                let account = password_login(&phone, &password)?;
+                let name = secret["name"].as_str().unwrap_or("").trim().to_string();
+                let mut parsed = account;
+                if !name.is_empty() {
+                    parsed["accountName"] = json!(name);
+                }
+                let account_id = stable_account_id(&parsed);
+                if account_id.is_empty() {
+                    return Err(Error::new("缺少账号身份"));
+                }
+                return Ok(json!({
+                    "identity": account_id,
+                    "public": account_view(&parsed),
+                    "secret": parsed,
+                    "desktop": false
+                }));
+            }
+            let raw = secret["token"]
+                .as_str()
+                .or_else(|| secret["json"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if raw.trim().is_empty() {
+                return Err(Error::new("请粘贴 Token 或完整 JSON"));
+            }
+            let mut parsed = parse_login_input(&raw)?;
+            // 扫码/短信登录传来的已是结构化凭据，parse_login_input 只认 token，
+            // 这里把其余字段补回去，否则积分（要 operationToken）会全部失效。
+            for key in [
+                "operationToken",
+                "refreshToken",
+                "accountId",
+                "expiresAt",
+                "apiKey",
+                "deviceId",
+                "installId",
+                "inviteBound",
+            ] {
+                if parsed[key].is_null() && !secret[key].is_null() {
+                    parsed[key] = secret[key].clone();
+                }
+            }
+            let token = parsed["token"].as_str().unwrap_or("").to_string();
+            if token.is_empty() {
+                return Err(Error::new("缺少聊天 token"));
+            }
+            let identity = jwt_identity(&token);
+            // 只有当前没有 accountId 时才用 JWT 里的 id 兜底；上游给的 accountId（masterUid）
+            // 必须保留，否则与 login.poll done 里 normalize_account 算出的 identity 不一致
+            if parsed["accountId"].as_str().unwrap_or("").trim().is_empty() && !identity.id.is_empty() {
+                parsed["accountId"] = json!(identity.id);
+            }
+            if identity.name.is_empty() {
+                if parsed["accountName"].is_null() {
+                    parsed["accountName"] = json!("TeleAgent 账号");
+                }
+            } else {
+                parsed["accountName"] = json!(identity.name);
+            }
+            let account_id = stable_account_id(&parsed);
+            if account_id.is_empty() {
+                return Err(Error::new("缺少账号身份"));
+            }
+            Ok(json!({
+                "identity": account_id,
+                "public": account_view(&parsed),
+                "secret": parsed,
+                "desktop": false
+            }))
+        }
+
+        "account.view" => Ok(account_view(&params["secret"])),
+        "account.identity" => {
+            // 宿主期望的是一个稳定的字符串标识，不是对象
+            let account_id = stable_account_id(&secret_of(&params));
+            if account_id.is_empty() {
+                return Err(Error::new("缺少账号身份"));
+            }
+            Ok(json!(account_id))
+        }
+
+        "token.ensure" | "token.refresh" => {
+            let token = credential("token")?;
+            match refresh_token(&token) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    if matches!(error.code.as_deref(), Some("sign_in_required")) {
+                        Err(error)
+                    } else {
+                        Ok(json!({ "accessToken": token }))
+                    }
+                }
+            }
+        }
+        "token.expiring" => Ok(json!(false)),
+
+        // 模型
+        "models.list" => Ok(fallback_models()),
+        "models.refresh" => {
+            let (id, token) = account_identity()?;
+            let device = device_of(&id);
+            let install = install_of(&id);
+            match fetch_remote_models(&token, &device, &install) {
+                Ok(models) => Ok(models),
+                Err(_) => Ok(fallback_models()),
+            }
+        }
+
+        // 对话
+        "conversation" => {
+            let mut body = sdk::take_body(&mut params).unwrap_or_else(|| json!({}));
+            sanitize_thinking(&mut body);
+            let (id, token) = account_identity()?;
+            let device = device_of(&id);
+            let install = install_of(&id);
+            let body_text = serde_json::to_string(&body).map_err(|_| Error::new("请求正文序列化失败"))?;
+            let mut headers = signature_headers(&token, &device, &install, "POST", CHAT_PATH, &body_text)?;
+            headers["Content-Type"] = json!("application/json");
+            headers["Accept"] = json!("text/event-stream");
+            headers["Authorization"] = json!(format!("Bearer {}", api_key()));
+            headers["x-session-id"] = json!(format!("ses_{}", uuid()?.replace('-', "")));
+            headers["x-message-id"] = json!(format!("msg_{}", uuid()?.replace('-', "")));
+
+            let url = format!("{ORIGIN}{CHAT_PATH}");
+            let mut response = http::open_raw_timeout("POST", &url, headers, Some(body_text.as_bytes()), 600_000)?;
+            let status = response.status;
+            if !(200..300).contains(&status) {
+                let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                return Err(Error::http(
+                    status,
+                    format!("TeleAgent 上游错误（HTTP {status}）：{}", redact(&truncate(&text, 300))),
+                ));
+            }
+            sdk::stream_head(status)?;
+            while let Some(chunk) = response.read()? {
+                sdk::stream_bytes(&chunk)?;
+            }
+            Ok(Value::Null)
+        }
+
+        // 积分
+        "usage.query" => {
+            let value = match portal_get("/companyStore/userCenter") {
+                Ok(value) => value,
+                Err(error) => {
+                    // 读不到就如实报错，不能返回 0 或空钱包让界面显示「0 积分」
+                    return Ok(json!({
+                        "available": null,
+                        "unit": "积分",
+                        "wallets": [],
+                        "windows": [],
+                        "error": format!("积分查询失败：{}", error.message),
+                        "hint": "积分需要 operationToken：请重新添加账号并粘贴含 operationToken 的 JSON"
+                    }));
+                }
+            };
+            let data = unwrap_data(&value);
+            // current_points_balance 是字符串（"6000.00"），不是数字
+            let balance = data["current_points_balance"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| data["current_points_balance"].as_f64())
+                .or_else(|| data["pointsBalance"].as_f64())
+                .or_else(|| data["points"].as_f64());
+            let plan = data["plan_display_name"]
+                .as_str()
+                .or_else(|| data["package_name"].as_str())
+                .or_else(|| data["planName"].as_str())
+                .unwrap_or("");
+            let max_concurrent = data["max_concurrent_tasks"].as_u64();
+            let Some(balance) = balance else {
+                return Ok(json!({
+                    "available": null,
+                    "unit": "积分",
+                    "wallets": [],
+                    "windows": [],
+                    "error": "上游 userCenter 未返回 current_points_balance，不能把未知剩余量显示为零"
+                }));
+            };
+            // 宿主界面读的是 wallets[].balance（不是 remaining）；形状对齐官方 wasm 插件的
+            // { available, availableView, unit, wallets:[{type:"credits", displayName, balance, unit, total?, used?, usedPercent?}], windows }
+            let total = data["current_points_total"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| data["current_points_total"].as_f64())
+                .filter(|v| *v > 0.0);
+            let used = total.map(|t| (t - balance).max(0.0));
+            let mut wallet = json!({
+                "type": "credits",
+                "sourceId": "points",
+                "displayName": "积分",
+                "balance": balance,
+                "unit": "积分"
+            });
+            if let Some(t) = total {
+                wallet["total"] = json!(t);
+            }
+            if let (Some(t), Some(u)) = (total, used) {
+                wallet["used"] = json!(u);
+                wallet["usedPercent"] = json!((u / t * 100.0).clamp(0.0, 100.0));
+            }
+            let view = if (balance.fract()).abs() < f64::EPSILON {
+                format!("{:.0} 积分", balance)
+            } else {
+                format!("{:.2} 积分", balance)
+            };
+            let mut report = json!({
+                "available": balance,
+                "availableView": view,
+                "unit": "积分",
+                "wallets": [wallet],
+                "windows": [],
+                "concurrency": max_concurrent
+            });
+            if !plan.is_empty() {
+                report["plan"] = json!(plan);
+                report["subscription"] = json!({ "planName": plan });
+            }
+            Ok(report)
+        }
+
+        // 签到 / 福利社
+        "claim.status" => {
+            let value = match portal_get("/companyStore/v3/checkDayTask?theme=light") {
+                Ok(value) => value,
+                Err(error) => return Ok(json!({ "outcome": "unavailable", "message": error.message })),
+            };
+            let data = unwrap_data(&value);
+            Ok(json!({
+                "outcome": if today_claimed(&data) { "done" } else { "available" },
+                "raw": data
+            }))
+        }
+
+        "claim" | "checkin.claim" => {
+            let before = match portal_get("/companyStore/v3/checkDayTask?theme=light") {
+                Ok(value) => value,
+                Err(error) => {
+                    return Ok(json!({
+                        "outcome": "failed",
+                        "message": format!("积分福利社不可用：{}", error.message)
+                    }));
+                }
+            };
+            let data = unwrap_data(&before);
+            if today_claimed(&data) {
+                return Ok(json!({ "outcome": "done", "message": "今日已签到" }));
+            }
+            let mut claimed = 0;
+            if let Some(rows) = data["activity_data"].as_array() {
+                for row in rows {
+                    if row["action_type"].as_str() != Some("api") {
+                        continue;
+                    }
+                    if row["action_status"].as_str() != Some("not_joined") {
+                        continue;
+                    }
+                    let jump = row["jump_url"].as_str().unwrap_or("").trim();
+                    if jump.is_empty() {
+                        continue;
+                    }
+                    // jump_url 是站点绝对路径（HAR 实测：
+                    //   "/superCowork/sapi/user/portal/companyStore/checkTask?type=daily_login"），
+                    // 必须以 ORIGIN 为基拼接，拼到 BASE（已含 /superCowork/sapi）会重复路径，
+                    // 请求打到错误地址 → 签到永远不成功。
+                    let target = if jump.starts_with("http") {
+                        jump.to_string()
+                    } else if jump.starts_with('/') {
+                        format!("{ORIGIN}{jump}")
+                    } else {
+                        format!("{PORTAL}/{jump}")
+                    };
+                    if let Ok(value) = portal_get(&target) {
+                        // 签到动作成功 = 业务 code 200（或 0）；HTTP 200 但业务失败不算领取成功
+                        let code = value["code"]
+                            .as_i64()
+                            .or_else(|| value["code"].as_str().and_then(|s| s.parse().ok()));
+                        if matches!(code, Some(200) | Some(0)) {
+                            claimed += 1;
+                        }
+                    }
+                }
+            }
+            let after = portal_get("/companyStore/v3/checkDayTask?theme=light")?;
+            let after_data = unwrap_data(&after);
+            let done = today_claimed(&after_data);
+            Ok(json!({
+                "outcome": if done || claimed > 0 { "claimed" } else { "failed" },
+                "message": if done || claimed > 0 {
+                    format!("签到完成，领取 {claimed} 个活动奖励")
+                } else {
+                    "签到未完成：上游未返回成功状态".to_string()
+                },
+                "claimed": claimed
+            }))
+        }
+
+        // 错误与重试
+        "classify" => Ok(json!({ "kind": "upstream", "retryable": false })),
+        "is_error_response" => Ok(json!(params["status"].as_u64().unwrap_or(502) >= 400)),
+        "error.policy" => Ok(json!({ "stop": false })),
+        "retry.decision" => Ok(json!({ "action": "default" })),
+        "retry_advice" => Ok(Value::Null),
+        "cooldown_models" => Ok(json!({ "models": [] })),
+        "images.capabilities" => Ok(json!({ "generation": false, "editing": false })),
+        "network.user-agent" => Ok(json!({ "accountWide": true })),
+
+        _ => Err(Error::unsupported()),
+    }
+}

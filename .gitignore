@@ -1,0 +1,20 @@
+# 构建产物与缓存
+/target/
+/dist/
+/staging/
+/docs/
+
+# 打包产物
+*.zip
+*.sha256
+
+# 本地构建期注入的真实值（绝不入库；仓库里只有 invite_code.txt.example）
+invite_code.txt
+
+# 本地内部材料（不入库）
+/PRIVACY-AUDIT.md
+/_icon/
+/_recon/
+
+# 构建日志
+*.log
