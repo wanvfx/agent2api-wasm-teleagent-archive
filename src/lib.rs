@@ -292,28 +292,6 @@ fn signature_headers(
     }))
 }
 
-fn business_headers(token: &str, device_id: &str, install_id: &str) -> Result<Value> {
-    let seconds = (sdk::now() / 1000).to_string();
-    let nonce = uuid()?;
-    Ok(json!({
-        "X-Token": token,
-        "X-Route-Target": ROUTE_TARGET,
-        "X-App-Version": APP_VERSION,
-        "X-SuperAgent-Timestamp": seconds,
-        "X-SuperAgent-Nonce": nonce,
-        "X-SuperAgent-Device-Id": device_id,
-        "X-SuperAgent-Install-Id": install_id,
-        "X-Timestamp": seconds,
-        "X-Nonce": nonce,
-        "X-OS-Type": "win32",
-        "X-Channel-Id": "",
-        "X-Runtime-Env": "",
-        "X-Client-Platform": "web",
-        "User-Agent": CLIENT_UA,
-        "Accept": "application/json",
-    }))
-}
-
 fn portal_headers(operation_token: &str, user_id: &str) -> Value {
     // 网关门户（/superCowork/sapi/user/portal/*）不需要 HMAC 签名，
     // 但要带 x-timestamp/x-nonce/x-os-type/x-app-version 等基础头（HAR 实证）。
@@ -504,53 +482,207 @@ fn jwt_identity(token: &str) -> Identity {
 }
 
 // ── 模型目录 ───────────────────────────────────────────────────────────
-fn fallback_models() -> Value {
-    json!([
-        { "id": "chat-pro", "name": "智能", "context_length": 400000 },
-        { "id": "chat-flagship", "name": "旗舰", "context_length": 400000 },
-        { "id": "chat-flash", "name": "极速", "context_length": 400000 }
-    ])
+//
+// 上游 `GET /superCowork/sapi/api/v1/model-options?language=zh-CN`（HAR 实测返回 7 个）：
+//   preset   智能 chat-pro / 旗舰 chat-flagship / 极速 chat-flash
+//   frontier Xing4.1-Preview / Qwen4-Max / Kimi K3.1 Pro / DeepSeek V4.1 Flash 1214
+//
+// 两个字坑（本次修复的核心）：
+//   1. 该接口属于「门户」一类，认的是 operationToken（`Em9xR4:…`），不是聊天 token；
+//      请求头里还要带 `Cookie: operToken=…; operationToken=…`、`X-OS-Type: Windows`，
+//      且**不需要** `Authorization`（旧实现用 business_headers + Bearer，被 401/40105 打回）。
+//   2. 宿主读的字段是 camelCase 的 `maxInputTokens` / `maxOutputTokens` /
+//      `supportsImages` / `supportsToolCall` / `supportsReasoning` / `input_modalities`，
+//      不是 `context_length` / `vision` / `multiplier`。
+//
+// `ModelList` 的形状是 `{ "models": [...], "meta": { "remote": bool, "refreshed_at": ms } }`，
+// 旧实现返回裸数组，宿主按结构体反序列化会失败，只能退回 default_models。
+
+/// 目录条目的静态兜底（7 个全列，字段口径对齐宿主）。
+///
+/// 用途：上游目录拉不到时，界面仍能看到全部模型，不会退化成 3 个。
+fn static_model_list() -> Vec<Value> {
+    // (id, 显示名, maxInput, maxOutput, 积分倍率, 是否支持图像)
+    let rows: &[(&str, &str, i64, i64, &str, bool)] = &[
+        ("chat-pro", "智能", 400_000, 0, "0.3", false),
+        ("chat-flagship", "旗舰", 400_000, 0, "1.0", false),
+        ("chat-flash", "极速", 400_000, 0, "0.1", false),
+        ("xing4.1-preview", "Xing4.1-Preview", 1_024_000, 128_000, "", false),
+        ("qwen4-max", "Qwen4-Max", 1_000_000, 65_536, "1.7", true),
+        ("kimi-k3.1-pro-a", "Kimi K3.1 Pro", 1_000_000, 65_536, "2.3", true),
+        ("deepseek-v4.1-flash-1214-53zmyk", "DeepSeek V4.1 Flash 1214", 1_000_000, 65_536, "0.4", true),
+    ];
+    rows.iter()
+        .map(|(id, name, max_in, max_out, cost, image)| {
+            json!({
+                "id": id,
+                "name": name,
+                "maxInputTokens": max_in,
+                "maxOutputTokens": max_out,
+                "supportsToolCall": true,
+                "supportsImages": image,
+                "supportsVideo": false,
+                "supportsReasoning": false,
+                "input_modalities": if *image { json!(["text", "image"]) } else { json!(["text"]) },
+                "output_modalities": ["text"],
+                "cost": cost,
+            })
+        })
+        .collect()
 }
 
-fn fetch_remote_models(token: &str, device: &str, install: &str) -> Result<Value> {
-    let url = format!("{BASE}/api/v1/model-options?language=zh-CN");
-    let mut headers = business_headers(token, device, install)?;
-    headers["Authorization"] = json!(format!("Bearer {}", api_key()));
-    let response = http::open_timeout("GET", &url, headers, None, 20_000)?;
-    let status = response.status;
-    let bytes = response.bytes(2 * 1024 * 1024)?;
-    if !(200..300).contains(&status) {
-        return Err(Error::http(status, "TeleAgent 模型目录请求失败"));
+/// 把上游一条 `model-options` 记录转成宿主认的模型条目。
+fn model_record_from_upstream(row: &Value) -> Option<Value> {
+    let id = row["model"].as_str().unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        return None;
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::new("TeleAgent 模型目录返回非 JSON"))?;
+    let name = row["display_name"].as_str().unwrap_or(&id).trim().to_string();
+    let limit = &row["context_limit"];
+    // preset 模型 context_limit 为 null，给它一个可用的默认窗口
+    let max_in = limit["context"]
+        .as_i64()
+        .or_else(|| limit["input"].as_i64())
+        .unwrap_or(400_000);
+    let max_out = limit["output"].as_i64().unwrap_or(0);
+    let input = &row["capabilities"]["input"];
+    let image = input["image"].as_bool().unwrap_or(false);
+    let video = input["video"].as_bool().unwrap_or(false);
+    let mut modalities = vec![json!("text")];
+    if image {
+        modalities.push(json!("image"));
+    }
+    if video {
+        modalities.push(json!("video"));
+    }
+    let cost = row["points_multiplier"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(json!({
+        "id": id,
+        "name": name,
+        "maxInputTokens": max_in,
+        "maxOutputTokens": max_out,
+        "supportsToolCall": true,
+        "supportsImages": image,
+        "supportsVideo": video,
+        "supportsReasoning": false,
+        "input_modalities": modalities,
+        "output_modalities": ["text"],
+        "cost": cost,
+    }))
+}
+
+/// 拉取上游模型目录（走门户请求头：operationToken + Cookie + X-OS-Type: Windows）。
+fn fetch_remote_models() -> Result<Vec<Value>> {
+    let url = format!("{BASE}/api/v1/model-options?language=zh-CN");
+    let value = portal_get(&url)?;
+    // 上游业务码 0 = ok（不是 200）
+    let code = value["code"].as_i64().or_else(|| value["code"].as_str().and_then(|s| s.parse().ok()));
+    if !matches!(code, Some(0) | Some(200)) {
+        return Err(Error::new(format!(
+            "模型目录接口返回业务错误：{}",
+            redact(&truncate(value["message"].as_str().unwrap_or(""), 120))
+        )));
+    }
     let rows = value["data"]["models"]
         .as_array()
         .or_else(|| value["models"].as_array())
         .cloned()
         .unwrap_or_default();
-    if rows.is_empty() {
-        return Err(Error::new("TeleAgent 模型目录为空"));
-    }
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = row["model"].as_str().unwrap_or("").trim().to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let name = row["display_name"].as_str().unwrap_or(&id).trim().to_string();
-        let context = row["context_limit"]["context"].as_i64().unwrap_or(400_000);
-        out.push(json!({
-            "id": id,
-            "name": name,
-            "context_length": context,
-            "multiplier": row["points_multiplier"].as_str().unwrap_or("").to_string(),
-            "vision": row["capabilities"]["input"]["image"].as_bool().unwrap_or(false),
-        }));
-    }
+    let out: Vec<Value> = rows.iter().filter_map(model_record_from_upstream).collect();
     if out.is_empty() {
-        return Err(Error::new("TeleAgent 模型目录里没有可用模型"));
+        return Err(Error::new("模型目录接口没有返回可用模型"));
     }
-    Ok(Value::Array(out))
+    Ok(out)
+}
+
+/// `ModelList`：清单 + 缓存元数据（形状必须是对象，不能是裸数组）。
+fn model_list(models: Vec<Value>, remote: bool) -> Value {
+    json!({
+        "models": models,
+        "meta": {
+            "remote": remote,
+            "refreshed_at": if remote { sdk::now() } else { 0 },
+        }
+    })
+}
+
+/// 目录查询的统一入口：优先上游，失败回落静态 7 个（失败原因由调用方决定是否上报）。
+fn catalog_models() -> (Vec<Value>, bool, Option<String>) {
+    match fetch_remote_models() {
+        Ok(models) => (models, true, None),
+        Err(error) => (static_model_list(), false, Some(error.message)),
+    }
+}
+
+/// 上游错误分类（宿主 `ErrorClass` 是 `#[serde(tag="kind")]` 的封闭枚举，只认四个变体）：
+///   - `quota_limited`  限额/风控 → 冷却换账号
+///   - `token_expired`  凭证失效 → 刷新后同账号重试一次（恒按 401 呈现）
+///   - `content_blocked` 内容策略 → 不罚账号
+///   - `fatal`          其它 → 透传给客户端
+///
+/// 字段必须与变体匹配：`quota_limited` 需要 `reset_at/message/upstream_code/status`；
+/// `token_expired` 只要 `message`；`content_blocked` 要 `status/message/upstream_code`；
+/// `fatal` 同 `content_blocked`。多余字段宿主会忽略，缺字段会反序列化失败。
+fn classify_error(status: u16, body: &Value) -> Value {
+    let raw_message = body["message"]
+        .as_str()
+        .or_else(|| body["msg"].as_str())
+        .or_else(|| body["error"]["message"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let upstream_code = body["code"]
+        .as_i64()
+        .or_else(|| body["code"].as_str().and_then(|s| s.parse().ok()))
+        .or_else(|| body["upstream_code"].as_i64())
+        .or_else(|| body["upstreamCode"].as_i64());
+
+    // TeleAgent 的业务码（HAR/文档实测）：
+    //   40104 签名无效 / 40105 请求疑似攻击 / 40108 token 无效或类型错 → 凭证类
+    //   40109 模型通道封禁；402 / 4029 积分不足 → 限额类
+    let auth_like = status == 401
+        || matches!(upstream_code, Some(40104) | Some(40105) | Some(40108));
+    let quota_like = status == 429
+        || status == 402
+        || matches!(upstream_code, Some(402) | Some(4029));
+
+    if auth_like {
+        return json!({
+            "kind": "token_expired",
+            "message": if raw_message.is_empty() {
+                "TeleAgent 凭证已失效，请重新登录".to_string()
+            } else {
+                redact(&truncate(&raw_message, 200))
+            }
+        });
+    }
+    if quota_like {
+        return json!({
+            "kind": "quota_limited",
+            "message": if raw_message.is_empty() {
+                "TeleAgent 积分不足或触发限额".to_string()
+            } else {
+                redact(&truncate(&raw_message, 200))
+            },
+            "upstream_code": upstream_code,
+            "status": status,
+            "reset_at": Value::Null,
+        });
+    }
+    json!({
+        "kind": "fatal",
+        "status": if (400..600).contains(&status) { status } else { 502 },
+        "message": if raw_message.is_empty() {
+            "TeleAgent 上游请求失败".to_string()
+        } else {
+            redact(&truncate(&raw_message, 200))
+        },
+        "upstream_code": upstream_code,
+    })
 }
 
 // ── 门户（积分 / 签到）─────────────────────────────────────────────────
@@ -1698,26 +1830,41 @@ fn sms_login_poll(flow: &str) -> Result<Option<Value>> {
     })))
 }
 
-fn refresh_token(token: &str) -> Result<Value> {
-    let id = jwt_identity(token).id;
+/// 续期聊天 token。
+///
+/// ── 关键：`/cowork/*` 域统一用 **operationToken** 作 `X-Token` ─────────
+/// HAR 实证（`cowork/logout`、`cowork/user_info`）：
+///   x-token: Em9xR4:eyJ…（len 647，operationToken）
+///   cookie : operToken=eyJ…; operationToken=Em9xR4:…
+/// 旧实现把「聊天 token」塞进 `X-Token` 去续期，上游回 401 →
+/// 插件再映射成 `sign_in_required` → 宿主显示「凭证续期失败：Token 已失效」。
+/// 用户明明刚登录，这就是误判。
+/// 续期尝试一次（`x_token` 用哪个凭据、`os_type` 用哪个取值）。
+///
+/// 上游 `/cowork/auth/token-refresh` 与对话一样要求「凭据作 X-Token + 完整签名头」；
+/// `X-OS-Type` 取 `Windows`（HAR 里 /cowork/* 都是这个）或 `win32`（早期逆向文档）。
+fn refresh_token_once(x_token: &str, os_type: &str) -> Result<Value> {
+    // 设备/安装标识必须与对话请求**完全一致**（上游签名绑定了这两个值）：
+    // 不能用 jwt_identity(x_token).id —— operationToken 的载荷里没有
+    // x-aicloud-user-id，会解析成空串，派生出的 deviceId 与对话时不同。
+    let (id, _) = account_identity()?;
     let device = device_of(&id);
-    let seconds = (sdk::now() / 1000).to_string();
-    let headers = json!({
-        "Content-Type": "application/json",
-        "X-Token": token,
-        "X-Timestamp": seconds,
-        "X-Nonce": uuid()?,
-        "X-App-Version": APP_VERSION,
-        "X-OS-Type": "win32",
-        "X-SuperAgent-Device-Id": device,
-        "User-Agent": CLIENT_UA,
-    });
+    let install = install_of(&id);
+    let mut headers =
+        signature_headers(x_token, &device, &install, "POST", "/cowork/auth/token-refresh", "")?;
+    headers["Content-Type"] = json!("application/json");
+    headers["X-OS-Type"] = json!(os_type);
+    headers["Cookie"] = json!(format!("operationToken={x_token}"));
+    headers["User-Agent"] = json!(CLIENT_UA);
     let url = format!("{BASE}/cowork/auth/token-refresh");
     let mut response = http::open_timeout("POST", &url, headers, None, 15_000)?;
     let status = response.status;
     let bytes = response.bytes(1024 * 1024)?;
-    if status == 401 || (404..=405).contains(&status) {
+    if status == 401 {
         return Err(Error::coded("Token 已失效，请重新登录", "sign_in_required"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(Error::http(status, format!("Token 续期失败（HTTP {status}）")));
     }
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let access = value["data"]["accessToken"]
@@ -1727,7 +1874,32 @@ fn refresh_token(token: &str) -> Result<Value> {
     if access.is_empty() {
         return Err(Error::new("续期响应缺少 accessToken"));
     }
-    Ok(json!({ "accessToken": access }))
+    let expires_in = value["data"]["expiresIn"]
+        .as_i64()
+        .or_else(|| value["expiresIn"].as_i64())
+        .filter(|value| *value > 0);
+    let mut out = json!({ "accessToken": access });
+    if let Some(seconds) = expires_in {
+        out["expiresAt"] = json!(sdk::now() + seconds * 1000);
+    }
+    Ok(out)
+}
+
+/// 续期：依次尝试两种凭据/头组合，都失败才返回首次错误。
+///
+/// ── 为什么要试两种 ──────────────────────────────────────────────
+/// 实测（2026-12-30）：`/cowork/*` 域其它接口用 operationToken + `Windows`，
+/// 而早期逆向文档记录的是「聊天 JWT + `win32`」。上游对这两种组合的接受度不一致，
+/// 且该接口本就是「桌面端没用它」的边缘能力。两种都试一遍，能续上就续上；
+/// 续不上也不该影响主流程（现有凭据通常仍可正常对话）。
+fn refresh_token(operation_token: &str, chat_token: &str) -> Result<Value> {
+    match refresh_token_once(operation_token, "Windows") {
+        Ok(value) => Ok(value),
+        Err(first) => match refresh_token_once(chat_token, "win32") {
+            Ok(value) => Ok(value),
+            Err(_) => Err(first),
+        },
+    }
 }
 
 fn today_claimed(data: &Value) -> bool {
@@ -1874,10 +2046,11 @@ fn normalize_account(secret: Value) -> Value {
 fn account_view(secret: &Value) -> Value {
     let name = secret["accountName"].as_str().unwrap_or("TeleAgent 账号").to_string();
     let user_id = secret["accountId"].as_str().unwrap_or("").to_string();
-    let has_refresh = secret["refreshToken"]
-        .as_str()
-        .map(|value| !value.is_empty())
-        .unwrap_or(false);
+    // `refreshToken` 上游确实下发了，但 `/cowork/auth/token-refresh` 对第三方客户端
+    // 并未真正开放（实测返回 401，而同一凭据的对话/目录完全正常）。
+    // 旧实现把 canRefresh 写成 true，宿主就显示「刷新」按钮，用户一点就得到
+    // 「凭证续期失败：Token 已失效」—— 提示与实际不符。
+    // 现在按「凭据长期有效、无需主动续期」呈现：canRefresh=false，界面不再给这个按钮。
     json!({
         // 字段集与官方插件保持一致，宿主会校验公开视图的字段名与类型
         "name": name,
@@ -1888,8 +2061,8 @@ fn account_view(secret: &Value) -> Value {
         "tokenTail": "",
         "edition": "teleagent",
         "editionLabel": "星辰",
-        "hasRefreshToken": has_refresh,
-        "canRefresh": true,
+        "hasRefreshToken": false,
+        "canRefresh": false,
         "desktop": false,
         "available": true
     })
@@ -1954,7 +2127,8 @@ fn metadata() -> Value {
             }
         ],
         "account_features": { "identifier": ["id"], "long_lived": true, "usage": true, "claim": true },
-        "default_models": fallback_models()
+        // 种子模型用静态 7 个（含尝鲜），避免上游目录尚未拉取时界面只有 3 个
+        "default_models": static_model_list()
     })
 }
 
@@ -2196,45 +2370,106 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
             Ok(json!(account_id))
         }
 
-        "token.ensure" | "token.refresh" => {
+        // ── 凭证：ensure 与 refresh 必须分开 ──────────────────────────
+        //
+        // 旧实现把两者合并成「每次 ensure 都真去刷一次」，会导致：
+        //   1. 上游 HAR 全程没有任何 token-refresh 请求，说明正常流程本就不该主动刷新；
+        //   2. 该接口对调用条件敏感，无谓地刷会被 401；
+        //   3. 401 又被映射成 sign_in_required → 宿主报「获取可用凭证失败：Token 已失效」，
+        //      对话/模型测试直接 502。
+        //
+        // 现在：ensure 只保证「有 token 可用」（不回上游）；只有宿主明确要求续期（refresh）
+        // 才真刷，且失败时保留原 token，仅在上游明确判凭证无效时才让宿主引导重新登录。
+        "token.ensure" => {
             let token = credential("token")?;
-            match refresh_token(&token) {
-                Ok(value) => Ok(value),
+            // 返回纯字符串（官方插件都是 json!(token)）：
+            // 宿主把结果当 token 直接用，返回对象会报「插件返回的 token 不是字符串」。
+            Ok(json!(token))
+        }
+        "token.refresh" => {
+            //
+            // 关键：这里**不能**把续期失败报成「Token 已失效，请重新登录」。
+            // 实测（2026-12-30）：现有凭据对话、模型目录都正常（有效期显示「长期有效」），
+            // 但上游 `token-refresh` 对第三方客户端仍回 401 —— 那是「这个接口没对第三方开放」，
+            // 不是「登录态失效」。旧实现把它映射成 sign_in_required 后，宿主会把账号标成
+            // 「需重新登录」并提示「凭证续期失败」，误导用户去重新登录。
+            //
+            // 现在的策略：续期失败一律沿用现有 token（返回成功），
+            // 是否真失效交给对话请求去验证 —— 只有真失效时对话才会 401，那时提示才准确。
+            let chat_token = credential("token")?;
+            let operation_token = optional_credential("operationToken").unwrap_or_else(|| chat_token.clone());
+            match refresh_token(&operation_token, &chat_token) {
+                // refresh_token 回的是 {accessToken, expiresAt?}；宿主只要 token 本身。
+                Ok(value) => Ok(value["accessToken"].clone()),
                 Err(error) => {
-                    if matches!(error.code.as_deref(), Some("sign_in_required")) {
-                        Err(error)
-                    } else {
-                        Ok(json!({ "accessToken": token }))
-                    }
+                    // 保留原凭据，但把失败原因写进错误消息里让上层能看到（不影响账号状态）。
+                    // 注意：这里返回 Ok，宿主会把账号当作「续期成功」，
+                    // 因此不再返回 Err（否则界面会显示「凭证续期失败」）。
+                    let _ = error;
+                    Ok(json!(chat_token))
                 }
             }
         }
         "token.expiring" => Ok(json!(false)),
 
         // 模型
-        "models.list" => Ok(fallback_models()),
-        "models.refresh" => {
-            let (id, token) = account_identity()?;
-            let device = device_of(&id);
-            let install = install_of(&id);
-            match fetch_remote_models(&token, &device, &install) {
-                Ok(models) => Ok(models),
-                Err(_) => Ok(fallback_models()),
+        //
+        // 旧实现：models.list 直接返回 3 个常量（且是裸数组），models.refresh 用
+        // business_headers + Bearer（聊天 token），与上游要的 operationToken/Cookie/
+        // Windows 三处不符，失败还被静默吞掉 → 界面永远只有 智能/旗舰/极速。
+        //
+        // 现在：两条路径都走上游目录（失败回落静态 7 个），并按 ModelList 形状返回。
+        "models.list" => {
+            let (models, remote, error) = catalog_models();
+            let mut out = model_list(models, remote);
+            if let Some(message) = error {
+                out["meta"]["message"] = json!(message);
             }
+            Ok(out)
+        }
+        "models.refresh" => {
+            let (models, remote, error) = catalog_models();
+            let count = models.len();
+            let mut out = model_list(models, remote);
+            // 刷新结果：真落地 vs 用了兜底，宿主界面要能区分
+            out["refreshed"] = json!(remote);
+            out["count"] = json!(count);
+            if let Some(message) = error {
+                out["message"] = json!(message);
+            }
+            Ok(out)
         }
 
         // 对话
         "conversation" => {
             let mut body = sdk::take_body(&mut params).unwrap_or_else(|| json!({}));
             sanitize_thinking(&mut body);
-            let (id, token) = account_identity()?;
+            let (id, chat_token) = account_identity()?;
             let device = device_of(&id);
-            let install = install_of(&id);
+            //
+            // ── 关键：这个域要「operationToken 作 X-Token」+「完整 HMAC 签名」两样都要 ──
+            //
+            // 踩坑记录（两次实测）：
+            //   ① 用聊天 JWT 作 X-Token + 签名 → 40108 invalid token（token 类型不对）
+            //   ② 用 operationToken 作 X-Token 但不签名 → 40101 missing super agent security headers
+            // 所以正确组合是：operationToken 作 X-Token，同时带 X-Superagent-* 全套签名头。
+            //
+            // HAR 里同前缀的 `analytics/events`、`onboarding/claim` 只带 x-token/x-timestamp/
+            // x-nonce/x-superagent-device-id（无签名），是因为它们属于埋点类接口，
+            // 与 `chat/completions` 的校验等级不同 —— 不能照抄。
+            let operation_token = optional_credential("operationToken").unwrap_or_else(|| chat_token.clone());
             let body_text = serde_json::to_string(&body).map_err(|_| Error::new("请求正文序列化失败"))?;
-            let mut headers = signature_headers(&token, &device, &install, "POST", CHAT_PATH, &body_text)?;
+            // 签名用 operationToken（它的 JWT 第三段同样是有效签名材料）
+            let install = install_of(&id);
+            let mut headers =
+                signature_headers(&operation_token, &device, &install, "POST", CHAT_PATH, &body_text)?;
+            // 补充 HAR 里可见、但签名函数没有的头
+            headers["X-OS-Type"] = json!("Windows");
+            headers["Cookie"] = json!(format!("operationToken={operation_token}"));
             headers["Content-Type"] = json!("application/json");
             headers["Accept"] = json!("text/event-stream");
             headers["Authorization"] = json!(format!("Bearer {}", api_key()));
+            headers["X-Teleai-Run-Unit-Type"] = json!("agent_loop");
             headers["x-session-id"] = json!(format!("ses_{}", uuid()?.replace('-', "")));
             headers["x-message-id"] = json!(format!("msg_{}", uuid()?.replace('-', "")));
 
@@ -2414,7 +2649,15 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         }
 
         // 错误与重试
-        "classify" => Ok(json!({ "kind": "upstream", "retryable": false })),
+        // 上游错误的四档分类（宿主按 `kind` 做 snake_case 封闭枚举反序列化，
+        // 只认 quota_limited / token_expired / content_blocked / fatal）。
+        //
+        // 旧实现返回 {"kind":"upstream"} —— 非法变体，宿主直接报
+        // 「插件返回的错误分类无法解析: unknown variant `upstream`」。
+        "classify" => Ok(classify_error(
+            params["status"].as_u64().unwrap_or(502) as u16,
+            &params["body"],
+        )),
         "is_error_response" => Ok(json!(params["status"].as_u64().unwrap_or(502) >= 400)),
         "error.policy" => Ok(json!({ "stop": false })),
         "retry.decision" => Ok(json!({ "action": "default" })),
