@@ -720,6 +720,760 @@ fn unwrap_data(value: &Value) -> Value {
     }
 }
 
+// ── 签到 / 福利社：两条前缀互为备用 ─────────────────────────────────
+//
+// 上游存在两套**都能用但覆盖范围不同**的前缀：
+//   A. `/superCowork/sapi/user/portal`      —— HAR 里 checkDayTask / userCenter 用的
+//   B. `/meter/super-agent/user/portal`     —— star-welfare 页面 VITE_API_PREFIX
+//
+// 实测发现：状态查询与动作领取在前端分别走这两套前缀
+//（`checkDayTask` 走 B、`jump_url` 里的签到动作是 A），
+// 只挂一条前缀会出现「一个能用、另一个 404/401」。所以两条都试，任一成功即算领到。
+// 顺序很关键：**网页版**（star-welfare 页面）实际用的前缀是 `/meter/super-agent/user/portal`
+//（逆向自 index-BbwjcCKP.js 的 `VITE_API_PREFIX`），桌面端才用 `/superCowork/sapi/user/portal`。
+// 用户现在走网页版，所以把网页版前缀放前面，桌面端前缀作回退。
+const CHECKIN_BASES: &[&str] = &[
+    "https://agent.teleai.com.cn/meter/super-agent/user/portal",
+    "https://agent.teleai.com.cn/superCowork/sapi/user/portal",
+];
+
+/// 读取签到状态：依次尝试两套前缀，返回第一个成功的 `data` 与其前缀。
+fn checkin_status() -> Result<(Value, String)> {
+    let mut last_error = String::new();
+    for base in CHECKIN_BASES {
+        // 网页版前端 `Qde()` = GET `/companyStore/v3/checkDayTask`（**不带 theme 参数**），
+        // 与桌面端的 `?theme=light` 不同。先去 theme 对齐网页版，带 theme 的变体由签到动作自行兜底。
+        let url = format!("{base}/companyStore/v3/checkDayTask");
+        match portal_get(&url) {
+            Ok(value) => {
+                let data = unwrap_data(&value);
+                if data.is_object() || data.is_array() {
+                    return Ok((data, (*base).to_string()));
+                }
+            }
+            Err(error) => last_error = error.message,
+        }
+    }
+    Err(Error::new(if last_error.is_empty() {
+        "签到状态接口不可用".to_string()
+    } else {
+        format!("签到状态接口不可用：{last_error}")
+    }))
+}
+
+/// 每日签到动作：查状态 → 未签则按 jump_url / 双前缀尝试 → 复查状态。
+fn run_daily_checkin() -> Result<Value> {
+    let (before, _) = match checkin_status() {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(json!({
+                "outcome": "failed",
+                "message": format!("积分福利社不可用：{}", error.message)
+            }));
+        }
+    };
+    if today_claimed(&before) {
+        return Ok(json!({ "outcome": "done", "message": "今日已签到" }));
+    }
+
+    let mut claimed = 0;
+    let mut attempts: Vec<String> = Vec::new();
+
+    // ── 通道 A：活动自身的 jump_url ───────────────────────────────
+    // HAR 实证：`checkDayTask` 的 `activity_data[].jump_url` 形如
+    //   "/superCowork/sapi/user/portal/companyStore/checkTask?type=daily_login"
+    // 前端对 `action_type: "api"` 的活动就是直接 `GET <jump_url>`。
+    if let Some(rows) = before["activity_data"].as_array() {
+        for row in rows {
+            if row["action_type"].as_str() != Some("api") {
+                continue;
+            }
+            let status = row["action_status"].as_str().unwrap_or("");
+            // 前端可领取状态白名单（star-welfare 里 `ife`）：incomplete / not_joined / fixed
+            if !matches!(status, "not_joined" | "incomplete" | "fixed") {
+                continue;
+            }
+            let jump = row["jump_url"].as_str().unwrap_or("").trim().to_string();
+            if jump.is_empty() {
+                continue;
+            }
+            if jump.starts_with("http") {
+                attempts.push(jump.clone());
+            } else if jump.starts_with('/') {
+                attempts.push(format!("{ORIGIN}{jump}"));
+                // ── 通道 B：同一动作换 star-welfare 页面的前缀再试一次 ──
+                if let Some(rest) = jump.strip_prefix("/superCowork/sapi/user/portal") {
+                    attempts.push(format!("{ORIGIN}/meter/super-agent/user/portal{rest}"));
+                }
+            }
+            // 从 jump_url 里取 type 参数，再按两个前缀各试一次
+            let type_param = query_param(&jump, "type").unwrap_or_default();
+            if !type_param.is_empty() {
+                for base in CHECKIN_BASES {
+                    attempts.push(format!("{base}/companyStore/checkTask?type={type_param}"));
+                }
+            }
+        }
+    }
+
+    // 注意：**不要**发无参 `checkTask`。
+    // HAR 实证：`GET /companyStore/checkTask`（无参）返回的是「可领任务列表」
+    //   {"code":200,"data":[{first_login 3000},{monthly_basic 3000}]}
+    // 它是查询、不是签到动作，`code 200` 会被误当成「签到成功」。
+    // 真正的每日签到必须带 `type=daily_login`。
+
+    // 去重后逐个尝试：任一返回业务成功就算领到
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut diagnostics: Vec<String> = Vec::new();
+    for url in attempts {
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let short = url.replace(ORIGIN, "");
+        match portal_get(&url) {
+            Ok(value) => {
+                let code = value["code"]
+                    .as_i64()
+                    .or_else(|| value["code"].as_str().and_then(|s| s.parse().ok()));
+                if matches!(code, Some(200) | Some(0)) {
+                    claimed += 1;
+                    diagnostics.push(format!("{short} → 成功"));
+                } else {
+                    let msg = value["message"]
+                        .as_str()
+                        .or_else(|| value["msg"].as_str())
+                        .unwrap_or("");
+                    diagnostics.push(format!(
+                        "{short} → code={:?} {}",
+                        code,
+                        redact(&truncate(msg, 60))
+                    ));
+                }
+            }
+            Err(error) => diagnostics.push(format!("{short} → {}", redact(&truncate(&error.message, 60)))),
+        }
+    }
+
+    let (after, _) = checkin_status()?;
+    let done = today_claimed(&after);
+    Ok(json!({
+        "outcome": if done || claimed > 0 { "claimed" } else { "failed" },
+        "message": if done || claimed > 0 {
+            format!("签到完成，领取 {claimed} 项奖励")
+        } else {
+            "签到未完成：两条通道都未返回成功状态".to_string()
+        },
+        "claimed": claimed,
+        "attempts": seen.len(),
+        // 失败时把每条尝试的结果带上，便于定位「上游到底回了什么」
+        "diagnostics": if claimed == 0 { json!(diagnostics) } else { Value::Null },
+    }))
+}
+
+// ── 福利社任务（tasks.v1）────────────────────────────────────────────
+//
+// 宿主「福利与任务」页面的数据来自插件 `tasks.list` / `tasks.categories` /
+// `tasks.run` 三个方法（见 host 的 `plugin_host/wasm/tasks.rs`）。
+// TeleAgent 的福利社任务全集在 `GET /companyStore/homePage?scene=web` 的
+// `permanent_activities`（常驻）与 `current_activities`（当前）里，
+// 每个活动形如：
+//   { task_code, status, points_amount, button_text, jump_url,
+//     checkin_info:{state,progress_day,progress_total}, rounds, promo, activity_id }
+// 领取判定与 star-welfare 前端 `e7`/`Ige` 完全对齐：
+//   status=ended 不可领；status=completed 已领；有 jump_url 走 jump；
+//   其余 status=active 的走 `GET /companyStore/checkTask?type=<task_code>`。
+// 21 天打卡（task_code=checkin_campaign）单独处理：
+//   checkin_info.state=not_enrolled → POST /campaign/enroll
+//   checkin_info.state=ongoing      → 领取已达成的里程碑
+//      POST /campaign/checkin_21day/claim { taskCode: "21_campaign:finish_dayN" }
+fn portal_post(path: &str, body: &Value) -> Result<Value> {
+    let operation = credential("operationToken")?;
+    let (user_id, _) = account_identity()?;
+    let url = if path.starts_with("http") {
+        if !path.starts_with(ORIGIN) {
+            return Err(Error::coded("积分福利社跳转域名不在白名单", "forbidden"));
+        }
+        path.to_string()
+    } else {
+        format!("{PORTAL}{path}")
+    };
+    let mut headers = portal_headers(&operation, &user_id);
+    headers["Content-Type"] = json!("application/json");
+    let text = serde_json::to_string(body).map_err(|_| Error::new("请求序列化失败"))?;
+    let response = http::open_raw_timeout("POST", &url, headers, Some(text.as_bytes()), 20_000)?;
+    let status = response.status;
+    let bytes = response.bytes(2 * 1024 * 1024)?;
+    if status == 401 || status == 403 {
+        return Err(Error::coded("积分凭据已失效，请重新登录", "sign_in_required"));
+    }
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if value.is_null() {
+        return Err(Error::http(status, format!("积分接口返回非 JSON（HTTP {status}）")));
+    }
+    Ok(value)
+}
+
+/// 读取福利社首页（任务全集）：`permanent_activities` + `current_activities`。
+fn welfare_home() -> Result<Value> {
+    let mut last_error = String::new();
+    for base in CHECKIN_BASES {
+        let url = format!("{base}/companyStore/homePage?scene=web");
+        match portal_get(&url) {
+            Ok(value) => {
+                let data = unwrap_data(&value);
+                if data.is_object() {
+                    return Ok(data);
+                }
+            }
+            Err(error) => last_error = error.message,
+        }
+    }
+    Err(Error::new(if last_error.is_empty() {
+        "福利社首页接口不可用".to_string()
+    } else {
+        format!("福利社首页接口不可用：{last_error}")
+    }))
+}
+
+/// 业务成功判定：code 为 200 或 0。
+fn business_ok(value: &Value) -> bool {
+    matches!(
+        value["code"].as_i64().or_else(|| value["code"].as_str().and_then(|s| s.parse().ok())),
+        Some(200) | Some(0)
+    )
+}
+
+/// 业务失败原因（message / msg）。
+fn business_message(value: &Value) -> String {
+    value["message"]
+        .as_str()
+        .or_else(|| value["msg"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 把一次领取请求的结果记成一条可读报告。
+fn claim_report(label: &str, value: &Value) -> (bool, String) {
+    if business_ok(value) {
+        (true, format!("{label} → 成功"))
+    } else {
+        let code = value["code"]
+            .as_i64()
+            .or_else(|| value["code"].as_str().and_then(|s| s.parse().ok()));
+        (
+            false,
+            format!("{label} → code={:?} {}", code, redact(&truncate(&business_message(value), 60))),
+        )
+    }
+}
+
+/// 领取一个 task_code 类任务：两个前缀各试一次 `GET /companyStore/checkTask?type=<code>`。
+fn claim_by_task_code(task_code: &str) -> (bool, String) {
+    let mut last = String::new();
+    for base in CHECKIN_BASES {
+        let url = format!("{base}/companyStore/checkTask?type={task_code}");
+        match portal_get(&url) {
+            Ok(value) => {
+                let (ok, message) = claim_report(task_code, &value);
+                if ok {
+                    return (true, message);
+                }
+                last = message;
+            }
+            Err(error) => last = format!("{task_code} → {}", redact(&truncate(&error.message, 60))),
+        }
+    }
+    (false, last)
+}
+
+/// 21 天打卡：读取活动详情（today_task / progress / reward_milestones）。
+///
+/// 前端 `E6` → `Vle({campaignId})` → `GET /campaign/detail?campaignId=<id>`。
+/// 返回里关键字段：
+///   - `state` / `progress_day` / `progress_total`
+///   - `today_task`: { task_code, name, desc, target_page, done, btn_text }
+///   - `reward_milestones`: [{ key, label, points, target, reached, claimed }]
+fn campaign_detail(campaign_id: &str) -> Result<Value> {
+    let mut last_error = String::new();
+    for base in CHECKIN_BASES {
+        let url = format!("{base}/campaign/detail?campaignId={campaign_id}");
+        match portal_get(&url) {
+            Ok(value) => {
+                let data = unwrap_data(&value);
+                if data.is_object() {
+                    return Ok(data);
+                }
+            }
+            Err(error) => last_error = error.message,
+        }
+    }
+    Err(Error::new(if last_error.is_empty() {
+        "打卡详情接口不可用".to_string()
+    } else {
+        format!("打卡详情接口不可用：{last_error}")
+    }))
+}
+
+/// 毫秒时间戳 → 北京时间 `YYYY-MM-DD HH:mm:ss`（桌面端 `Id()` 的格式）。
+fn beijing_stamp(ms: i64) -> String {
+    let secs = ms / 1000 + 8 * 3600;
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        y,
+        m,
+        d,
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+/// 21 天打卡「今日任务」上报（桌面端逆向：`app.asar` 的 `oae`）。
+///
+///   POST {base}/campaign/checkin_21day/report
+///   body: { taskCode, clientEventId, sessionId, querySentAt, userInteractAt }
+///   resp.data.result: "success" | "pending" | "duplicate"
+///
+/// `querySentAt` / `userInteractAt` 都是北京时间 "YYYY-MM-DD HH:mm:ss"。
+fn report_checkin_task(task_code: &str, session_id: &str, query_sent_at: &str) -> Result<Value> {
+    let body = json!({
+        "taskCode": task_code,
+        "clientEventId": format!("evt_{}", uuid()?.replace('-', "")),
+        "sessionId": session_id,
+        "querySentAt": query_sent_at,
+        "userInteractAt": query_sent_at,
+    });
+    let mut last_error = String::new();
+    for base in CHECKIN_BASES {
+        let url = format!("{base}/campaign/checkin_21day/report");
+        match portal_post(&url, &body) {
+            Ok(value) => {
+                let data = unwrap_data(&value);
+                // 必须带 result 字段才算真返回（否则可能是别的前缀 404 的 JSON 体，
+                // 或者业务报错的 {code,message} 对象）
+                if data.get("result").and_then(|v| v.as_str()).is_some() {
+                    return Ok(data);
+                }
+                let code = value["code"]
+                    .as_i64()
+                    .or_else(|| value["code"].as_str().and_then(|s| s.parse().ok()));
+                last_error = format!(
+                    "code={:?} {}",
+                    code,
+                    value["message"]
+                        .as_str()
+                        .or_else(|| value["msg"].as_str())
+                        .unwrap_or("上报未返回 result")
+                );
+            }
+            Err(error) => last_error = error.message,
+        }
+    }
+    Err(Error::new(format!("打卡上报接口不可用：{last_error}")))
+}
+
+/// 发一次最小对话（用于完成「和 TeleAgent 完成第一次对话」这类行为型今日任务）。
+///
+/// 21 天打卡的 today_task 前端只有「去完成」→ `target_page`（home）导航，
+/// 真正的完成靠客户端在用户发消息后**主动上报**（见 `report_checkin_task`）。
+/// 这里用与 `conversation` 同一套签名头向 CHAT_PATH 发一条最小消息再读完 SSE，
+/// 返回本次使用的 `x-session-id`（上报时作为 sessionId）。
+fn chat_probe(content: &str) -> Result<String> {
+    let (id, chat_token) = account_identity()?;
+    let device = device_of(&id);
+    let operation_token = optional_credential("operationToken").unwrap_or_else(|| chat_token.clone());
+    let install = install_of(&id);
+    // 模型优先用最便宜的极速模型；从目录里挑，目录拉不到再写死回落
+    let (models, _, _) = catalog_models();
+    let model = models
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .find(|id| *id == "chat-flash")
+        .or_else(|| models.iter().filter_map(|m| m["id"].as_str()).find(|id| *id == "chat-pro"))
+        .unwrap_or("chat-flash")
+        .to_string();
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "stream": true
+    });
+    let body_text = serde_json::to_string(&body).map_err(|_| Error::new("请求正文序列化失败"))?;
+    let mut headers = signature_headers(&operation_token, &device, &install, "POST", CHAT_PATH, &body_text)?;
+    let session_id = format!("ses_{}", uuid()?.replace('-', ""));
+    headers["X-OS-Type"] = json!("Windows");
+    headers["Cookie"] = json!(format!("operationToken={operation_token}"));
+    headers["Content-Type"] = json!("application/json");
+    headers["Accept"] = json!("text/event-stream");
+    headers["Authorization"] = json!(format!("Bearer {}", api_key()));
+    headers["X-Teleai-Run-Unit-Type"] = json!("agent_loop");
+    headers["x-session-id"] = json!(session_id);
+    headers["x-message-id"] = json!(format!("msg_{}", uuid()?.replace('-', "")));
+    let url = format!("{ORIGIN}{CHAT_PATH}");
+    let mut response = http::open_raw_timeout("POST", &url, headers, Some(body_text.as_bytes()), 120_000)?;
+    let status = response.status;
+    if !(200..300).contains(&status) {
+        let bytes = response.bytes(1024 * 1024).unwrap_or_default();
+        return Err(Error::http(
+            status,
+            format!("自动对话上游返回 HTTP {status}：{}", redact(&truncate(&String::from_utf8_lossy(&bytes), 160))),
+        ));
+    }
+    // 把 SSE 流读完，确保上游把这次对话记为完成
+    let mut got = 0usize;
+    while let Some(chunk) = response.read()? {
+        got += chunk.len();
+        if got > 4 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(session_id)
+}
+
+/// 执行全部福利社任务（「能做的全部自动做」）。返回 (成功数, 报告列表, 说明)。
+fn run_welfare_tasks() -> Result<(u32, Vec<Value>, String)> {
+    let mut reports: Vec<Value> = Vec::new();
+    let mut claimed: u32 = 0;
+
+    // 1) 每日签到：复用签到逻辑（checkDayTask 的 action_type=api）
+    match run_daily_checkin() {
+        Ok(value) => {
+            let ok = value["outcome"].as_str() == Some("claimed") || value["outcome"].as_str() == Some("done");
+            if ok {
+                claimed += 1;
+            }
+            reports.push(json!({
+                "task": "daily_checkin",
+                "label": "每日签到",
+                "success": ok,
+                "message": value["message"].as_str().unwrap_or(""),
+            }));
+        }
+        Err(error) => reports.push(json!({
+            "task": "daily_checkin",
+            "label": "每日签到",
+            "success": false,
+            "message": redact(&truncate(&error.message, 120)),
+        })),
+    }
+
+    // 2) 福利社任务全集：homePage 的常驻 + 当前活动
+    let home = welfare_home()?;
+    let mut activities: Vec<Value> = Vec::new();
+    if let Some(rows) = home["permanent_activities"].as_array() {
+        activities.extend(rows.iter().cloned());
+    }
+    if let Some(rows) = home["current_activities"].as_array() {
+        activities.extend(rows.iter().cloned());
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for activity in &activities {
+        let task_code = activity["task_code"].as_str().unwrap_or("").to_string();
+        let label = activity["name"]
+            .as_str()
+            .or_else(|| activity["promo"]["title"].as_str())
+            .unwrap_or(&task_code)
+            .to_string();
+        let status = activity["status"].as_str().unwrap_or("");
+        if task_code.is_empty() {
+            continue;
+        }
+        if !seen.insert(task_code.clone()) {
+            continue;
+        }
+        // 已结束 / 已完成 → 跳过
+        if matches!(status, "ended" | "completed") {
+            reports.push(json!({
+                "task": task_code, "label": label, "success": true,
+                "message": if status == "completed" { "已领取" } else { "已结束" },
+                "skipped": true,
+            }));
+            continue;
+        }
+
+        // 21 天打卡：报名 / 今日任务 / 里程碑
+        if task_code == "checkin_campaign" {
+            let state = activity["checkin_info"]["state"].as_str().unwrap_or("");
+            let campaign_id = match &activity["campaign_id"] {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            if state == "not_enrolled" {
+                if campaign_id.is_empty() {
+                    reports.push(json!({
+                        "task": task_code, "label": label, "success": false,
+                        "message": "缺少 campaign_id，无法报名",
+                    }));
+                    continue;
+                }
+                let body = json!({ "campaignId": campaign_id, "source": "other" });
+                match portal_post(&format!("{}/campaign/enroll", CHECKIN_BASES[0]), &body) {
+                    Ok(value) => {
+                        let (ok, message) = claim_report("21天打卡报名", &value);
+                        if ok { claimed += 1; }
+                        reports.push(json!({ "task": task_code, "label": label, "success": ok, "message": message }));
+                    }
+                    Err(error) => reports.push(json!({
+                        "task": task_code, "label": label, "success": false,
+                        "message": redact(&truncate(&error.message, 120)),
+                    })),
+                }
+                // 报名后继续尝试领取已达成的里程碑（当天可能已达成）
+            }
+            if state == "ongoing" || state == "not_enrolled" {
+                // ── 今日任务（行为型）────────────────────────────────
+                // 桌面端 3.4.0 的机制（app.asar 逆向）：
+                //   用户发消息命中今天任务后，客户端调
+                //   POST /campaign/checkin_21day/report
+                //   {taskCode, clientEventId:"evt_<uuid>", sessionId, querySentAt, userInteractAt}
+                //   resp.data.result: success | pending | duplicate
+                // 所以这里走同一流程：发一次对话 → 立刻上报。
+                if !campaign_id.is_empty() {
+                    if let Ok(detail) = campaign_detail(&campaign_id) {
+                        // 两种前缀返回的字段命名不同：web 前缀是 snake_case（today_task / task_code），
+                        // 桌面端前缀是 camelCase（todayTask / taskCode，见 app.asar 的 sae()）。
+                        let today = if detail["today_task"].is_object() {
+                            &detail["today_task"]
+                        } else {
+                            &detail["todayTask"]
+                        };
+                        let pick = |names: &[&str]| -> String {
+                            for n in names {
+                                if let Some(s) = today.get(*n).and_then(|v| v.as_str()) {
+                                    if !s.is_empty() {
+                                        return s.to_string();
+                                    }
+                                }
+                            }
+                            String::new()
+                        };
+                        let done = today["done"].as_bool() == Some(true);
+                        let task_code_today = pick(&["task_code", "taskCode"]);
+                        let has_today = today.is_object() && !task_code_today.is_empty();
+                        if has_today && !done {
+                            let name = pick(&["name", "taskName", "taskShortName"]);
+                            let desc = pick(&["desc", "taskDesc"]);
+                            let task_type = pick(&["task_type", "taskType"]);
+                            let keywords: Vec<String> = ["keywords"]
+                                .iter()
+                                .find_map(|k| today.get(*k).and_then(|v| v.as_array()))
+                                .map(|rows| rows.iter().filter_map(|row| row.as_str().map(str::to_string)).collect())
+                                .unwrap_or_default();
+                            let event_keys: Vec<String> = ["event_keys", "eventKeys"]
+                                .iter()
+                                .find_map(|k| today.get(*k).and_then(|v| v.as_array()))
+                                .map(|rows| rows.iter().filter_map(|row| row.as_str().map(str::to_string)).collect())
+                                .unwrap_or_default();
+                            let chat_event = event_keys.iter().any(|k| {
+                                matches!(k.as_str(), "dialog.send" | "dialog.mobile_send" | "dialog.cloud_send")
+                            });
+                            // task_type 缺失时按桌面端口径：有 event_keys = action，否则 text
+                            let is_text = task_type == "text"
+                                || (task_type.is_empty() && event_keys.is_empty());
+                            let can_auto = (is_text && (event_keys.is_empty() || chat_event))
+                                || (task_type == "action" && chat_event);
+                            if can_auto {
+                                // 文本类任务：keywords 非空时 query 必须包含其中一个
+                                let content = keywords
+                                    .iter()
+                                    .find(|k| !k.trim().is_empty())
+                                    .cloned()
+                                    .unwrap_or_else(|| "你好".to_string());
+                                let sent_at = beijing_stamp(sdk::now());
+                                match chat_probe(&content) {
+                                    Ok(session_id) => {
+                                        let mut attempts = today["mobile_max_poll_attempts"]
+                                            .as_i64()
+                                            .or_else(|| today["mobileMaxPollAttempts"].as_i64())
+                                            .filter(|n| *n > 0)
+                                            .unwrap_or(3);
+                                        let delay_ms = today["mobile_request_delay_seconds"]
+                                            .as_i64()
+                                            .or_else(|| today["mobileRequestDelaySeconds"].as_i64())
+                                            .filter(|n| *n > 0)
+                                            .unwrap_or(10) as u64
+                                            * 1000;
+                                        let mut final_result = String::new();
+                                        let mut loop_err = String::new();
+                                        for attempt in 0..attempts.max(1) {
+                                            match report_checkin_task(&task_code_today, &session_id, &sent_at) {
+                                                Ok(data) => {
+                                                    let result = data["result"].as_str().unwrap_or("").to_string();
+                                                    if result == "pending" {
+                                                        final_result = result;
+                                                        if attempt + 1 < attempts {
+                                                            let _ = sdk::sleep(delay_ms);
+                                                            continue;
+                                                        }
+                                                        break;
+                                                    }
+                                                    final_result = result;
+                                                    break;
+                                                }
+                                                Err(error) => {
+                                                    loop_err = error.message;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        let ok = final_result == "success" || final_result == "duplicate";
+                                        if ok { claimed += 1; }
+                                        reports.push(json!({
+                                            "task": "checkin_campaign.today",
+                                            "label": label,
+                                            "success": ok,
+                                            "message": if ok {
+                                                format!("今日任务上报成功（{name}）")
+                                            } else if !loop_err.is_empty() {
+                                                format!("今日任务「{name}」上报失败：{}", redact(&truncate(&loop_err, 100)))
+                                            } else if final_result == "pending" {
+                                                format!("今日任务「{name}」上报：移动端证据未就绪（pending）")
+                                            } else {
+                                                format!("今日任务「{name}」上报未成功（result={final_result}）")
+                                            },
+                                        }));
+                                    }
+                                    Err(error) => reports.push(json!({
+                                        "task": "checkin_campaign.today",
+                                        "label": label,
+                                        "success": false,
+                                        "message": format!("今日任务「{name}」自动对话失败：{}", redact(&truncate(&error.message, 100))),
+                                    })),
+                                }
+                            } else {
+                                reports.push(json!({
+                                    "task": "checkin_campaign.today",
+                                    "label": label,
+                                    "success": true,
+                                    "message": format!("今日任务「{name}」类型（{task_type}）不支持自动完成，跳过"),
+                                    "skipped": true,
+                                }));
+                            }
+                        } else if done {
+                            reports.push(json!({
+                                "task": "checkin_campaign.today",
+                                "label": label,
+                                "success": true,
+                                "message": "今日任务已完成",
+                                "skipped": true,
+                            }));
+                        }
+                    }
+                }
+                // 领取已达成的里程碑
+                let mut milestone_ok = 0u32;
+                if let Some(rows) = activity["reward_milestones"].as_array() {
+                    for row in rows {
+                        let reached = row["reached"].as_bool() == Some(true);
+                        let already = row["claimed"].as_bool() == Some(true);
+                        let target = row["target"].as_i64().unwrap_or(0);
+                        if !reached || already || target <= 0 {
+                            continue;
+                        }
+                        let task_code_m = format!("21_campaign:finish_day{target}");
+                        let body = json!({ "taskCode": task_code_m });
+                        match portal_post(&format!("{}/campaign/checkin_21day/claim", CHECKIN_BASES[0]), &body) {
+                            Ok(value) => {
+                                let (ok, message) = claim_report(&task_code_m, &value);
+                                if ok { milestone_ok += 1; claimed += 1; }
+                                reports.push(json!({ "task": task_code_m, "label": label, "success": ok, "message": message }));
+                            }
+                            Err(error) => reports.push(json!({
+                                "task": task_code_m, "label": label, "success": false,
+                                "message": redact(&truncate(&error.message, 120)),
+                            })),
+                        }
+                    }
+                }
+                if milestone_ok == 0 {
+                    reports.push(json!({
+                        "task": task_code, "label": label, "success": true,
+                        "message": "进行中，暂无可领取的里程碑",
+                        "skipped": true,
+                    }));
+                }
+                continue;
+            }
+            reports.push(json!({
+                "task": task_code, "label": label, "success": true,
+                "message": "打卡状态无需处理", "skipped": true,
+            }));
+            continue;
+        }
+
+        // 邀请奖励：需要好友注册，无法自动完成
+        if task_code == "invite_reward" {
+            reports.push(json!({
+                "task": task_code, "label": label, "success": true,
+                "message": "邀请类任务需手动邀请好友", "skipped": true,
+            }));
+            continue;
+        }
+
+        // 其余 task_code 类任务：status=active 才领
+        if status != "active" {
+            reports.push(json!({
+                "task": task_code, "label": label, "success": true,
+                "message": "当前状态不可领取", "skipped": true,
+            }));
+            continue;
+        }
+        // 若活动自带 api 型 jump_url，优先用它（前端对 action_type=api 直接 GET jump_url）
+        let jump = activity["jump_url"].as_str().unwrap_or("").trim().to_string();
+        let (ok, message) = if !jump.is_empty() && jump.contains("checkTask") {
+            match portal_get(&jump) {
+                Ok(value) => claim_report(&task_code, &value),
+                Err(error) => (false, format!("{task_code} → {}", redact(&truncate(&error.message, 60)))),
+            }
+        } else {
+            claim_by_task_code(&task_code)
+        };
+        if ok { claimed += 1; }
+        reports.push(json!({ "task": task_code, "label": label, "success": ok, "message": message }));
+    }
+
+    // 3) 补充兜底：`checkTask`（无参）返回「可领任务列表」（HAR 实证），
+    //    覆盖 homePage 未列出的任务。只领未处理过的 task_code。
+    let mut extra: Vec<String> = Vec::new();
+    for base in CHECKIN_BASES {
+        let url = format!("{base}/companyStore/checkTask");
+        if let Ok(value) = portal_get(&url) {
+            if let Some(rows) = value["data"].as_array() {
+                for row in rows {
+                    if let Some(code) = row["task_code"].as_str() {
+                        if !code.is_empty() && !seen.contains(code) {
+                            extra.push(code.to_string());
+                        }
+                    }
+                }
+                if !extra.is_empty() { break; }
+            }
+        }
+    }
+    for code in extra {
+        if !seen.insert(code.clone()) { continue; }
+        let (ok, message) = claim_by_task_code(&code);
+        if ok { claimed += 1; }
+        reports.push(json!({ "task": code, "label": code, "success": ok, "message": message }));
+    }
+
+    Ok((claimed, reports, String::new()))
+}
+
 /// 请求正文清洗：上游只认 low/high/max。
 fn sanitize_thinking(body: &mut Value) {
     let Some(object) = body.as_object_mut() else { return };
@@ -1904,24 +2658,30 @@ fn refresh_token(operation_token: &str, chat_token: &str) -> Result<Value> {
 
 fn today_claimed(data: &Value) -> bool {
     // 签到状态由 activity_data 里每日签到活动的 action_status 决定：
-    //   not_joined = 未领取；其他（joined/finished 等）= 已领取/已完成
+    //   **可领取** 白名单与 star-welfare 前端完全一致：
+    //     ife = ["incomplete", "not_joined", "fixed"]
+    //   （逆向自 /meter/teleagent/user/portal/assets/index-BbwjcCKP.js）
+    //   只要还有「可领取」的每日签到活动，就视为「未签到」。
+    //   其它状态（joined / finished / claimed / done 等）= 已领取。
     if data["claimed_today"].as_bool() == Some(true) || data["checked_today"].as_bool() == Some(true) {
         return true;
     }
     if let Some(rows) = data["activity_data"].as_array() {
-        // 只要没有「可领取（action_type=api 且 not_joined）」的活动，就视为已领
         let mut has_daily = false;
-        let mut all_done = true;
+        let mut any_claimable = false;
         for row in rows {
             if row["action_type"].as_str() != Some("api") {
                 continue;
             }
             has_daily = true;
-            if row["action_status"].as_str() == Some("not_joined") {
-                all_done = false;
+            let status = row["action_status"].as_str().unwrap_or("");
+            // 前端可领取白名单：incomplete / not_joined / fixed
+            if matches!(status, "not_joined" | "incomplete" | "fixed") {
+                any_claimable = true;
             }
         }
-        return has_daily && all_done;
+        // 有每日签到活动、且没有任何「可领取」项 → 已签到
+        return has_daily && !any_claimable;
     }
     false
 }
@@ -2574,78 +3334,69 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
 
         // 签到 / 福利社
         "claim.status" => {
-            let value = match portal_get("/companyStore/v3/checkDayTask?theme=light") {
+            let (data, _) = match checkin_status() {
                 Ok(value) => value,
                 Err(error) => return Ok(json!({ "outcome": "unavailable", "message": error.message })),
             };
-            let data = unwrap_data(&value);
             Ok(json!({
                 "outcome": if today_claimed(&data) { "done" } else { "available" },
                 "raw": data
             }))
         }
 
-        "claim" | "checkin.claim" => {
-            let before = match portal_get("/companyStore/v3/checkDayTask?theme=light") {
-                Ok(value) => value,
-                Err(error) => {
-                    return Ok(json!({
-                        "outcome": "failed",
-                        "message": format!("积分福利社不可用：{}", error.message)
-                    }));
-                }
-            };
-            let data = unwrap_data(&before);
-            if today_claimed(&data) {
-                return Ok(json!({ "outcome": "done", "message": "今日已签到" }));
+        "claim" | "checkin.claim" => run_daily_checkin(),
+
+        // ── 福利社任务（宿主「福利与任务」页面）────────────────────────
+        "tasks.list" => Ok(json!([
+            {
+                "id": "welfare-tasks",
+                "label": "福利社全部任务（每日签到 / 首登 / 月度 / 电信员工等）",
+                "enabled": true,
+                "times": ["08:00", "20:00"],
+                "utc_offset_minutes": 480,
+                "checkin": false
+            },
+            {
+                "id": "checkin-21day",
+                "label": "21 天打卡（报名与里程碑奖励）",
+                "enabled": true,
+                "times": ["08:10", "20:10"],
+                "utc_offset_minutes": 480,
+                "checkin": false
             }
-            let mut claimed = 0;
-            if let Some(rows) = data["activity_data"].as_array() {
-                for row in rows {
-                    if row["action_type"].as_str() != Some("api") {
-                        continue;
+        ])),
+        "tasks.categories" => Ok(json!({
+            "welfare-tasks": "rewards",
+            "checkin-21day": "checkin"
+        })),
+        "tasks.run" => {
+            let task = params["task"].as_str().unwrap_or("").to_string();
+            if task == "welfare-tasks" || task == "checkin-21day" {
+                match run_welfare_tasks() {
+                    Ok((claimed, reports, _)) => {
+                        let failed = reports.iter().filter(|row| row["success"].as_bool() == Some(false)).count();
+                        let skipped = reports.iter().filter(|row| row["skipped"].as_bool() == Some(true)).count();
+                        let ok = failed == 0;
+                        let message = if ok {
+                            format!("福利社任务已处理：领取 {claimed} 项，跳过 {skipped} 项")
+                        } else {
+                            format!("福利社任务部分失败：领取 {claimed} 项，失败 {failed} 项")
+                        };
+                        Ok(json!({
+                            "success": ok,
+                            "message": message,
+                            "report": { "credit": claimed, "tasks": reports },
+                        }))
                     }
-                    if row["action_status"].as_str() != Some("not_joined") {
-                        continue;
-                    }
-                    let jump = row["jump_url"].as_str().unwrap_or("").trim();
-                    if jump.is_empty() {
-                        continue;
-                    }
-                    // jump_url 是站点绝对路径（HAR 实测：
-                    //   "/superCowork/sapi/user/portal/companyStore/checkTask?type=daily_login"），
-                    // 必须以 ORIGIN 为基拼接，拼到 BASE（已含 /superCowork/sapi）会重复路径，
-                    // 请求打到错误地址 → 签到永远不成功。
-                    let target = if jump.starts_with("http") {
-                        jump.to_string()
-                    } else if jump.starts_with('/') {
-                        format!("{ORIGIN}{jump}")
-                    } else {
-                        format!("{PORTAL}/{jump}")
-                    };
-                    if let Ok(value) = portal_get(&target) {
-                        // 签到动作成功 = 业务 code 200（或 0）；HTTP 200 但业务失败不算领取成功
-                        let code = value["code"]
-                            .as_i64()
-                            .or_else(|| value["code"].as_str().and_then(|s| s.parse().ok()));
-                        if matches!(code, Some(200) | Some(0)) {
-                            claimed += 1;
-                        }
-                    }
+                    Err(error) => Ok(json!({
+                        "success": false,
+                        "message": redact(&truncate(&error.message, 200)),
+                        "report": { "credit": 0, "tasks": [] },
+                    })),
                 }
+            } else {
+                Err(Error::new(format!("未知任务：{task}")))
             }
-            let after = portal_get("/companyStore/v3/checkDayTask?theme=light")?;
-            let after_data = unwrap_data(&after);
-            let done = today_claimed(&after_data);
-            Ok(json!({
-                "outcome": if done || claimed > 0 { "claimed" } else { "failed" },
-                "message": if done || claimed > 0 {
-                    format!("签到完成，领取 {claimed} 个活动奖励")
-                } else {
-                    "签到未完成：上游未返回成功状态".to_string()
-                },
-                "claimed": claimed
-            }))
         }
 
         // 错误与重试

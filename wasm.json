@@ -17,7 +17,8 @@
     "clock.v1",
     "random.v1",
     "locks.v1",
-    "errors.v1"
+    "errors.v1",
+    "tasks.v1"
   ],
   "origins": [
     "https://agent.teleai.com.cn",
